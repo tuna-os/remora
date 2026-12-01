@@ -240,3 +240,101 @@ func TestRemoveUupdHookKeepsOtherDropins(t *testing.T) {
 		t.Errorf("unrelated drop-in removed: %v", err)
 	}
 }
+
+// recordSystemctl returns a systemctl stand-in that records each call and
+// fails the call whose first argument is failOn.
+func recordSystemctl(calls *[]string, failOn string) func(...string) error {
+	return func(args ...string) error {
+		*calls = append(*calls, strings.Join(args, " "))
+		if len(args) > 0 && args[0] == failOn {
+			return errors.New(failOn + " failed")
+		}
+		return nil
+	}
+}
+
+func assertCalls(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("systemctl calls = %q, want %q", got, want)
+	}
+}
+
+func TestEnableTriggersWithUupd(t *testing.T) {
+	root := t.TempDir()
+	var calls []string
+	if err := EnableTriggers(root, true, recordSystemctl(&calls, "")); err != nil {
+		t.Fatal(err)
+	}
+	assertCalls(t, calls, "enable --now "+TimerName, "daemon-reload")
+	if got := readFile(t, filepath.Join(root, UupdDropinPath)); got != UupdDropin() {
+		t.Errorf("uupd hook not armed: got %q", got)
+	}
+}
+
+func TestEnableTriggersWithoutUupdLeavesHookAlone(t *testing.T) {
+	root := t.TempDir()
+	var calls []string
+	if err := EnableTriggers(root, false, recordSystemctl(&calls, "")); err != nil {
+		t.Fatal(err)
+	}
+	assertCalls(t, calls, "enable --now "+TimerName)
+	if _, err := os.Stat(filepath.Join(root, UupdDropinPath)); !os.IsNotExist(err) {
+		t.Errorf("hook written on a host without uupd: %v", err)
+	}
+}
+
+func TestEnableTriggersTimerFailureStopsBeforeHook(t *testing.T) {
+	root := t.TempDir()
+	var calls []string
+	if err := EnableTriggers(root, true, recordSystemctl(&calls, "enable")); err == nil {
+		t.Fatal("EnableTriggers = nil, want the timer error")
+	}
+	assertCalls(t, calls, "enable --now "+TimerName)
+	if _, err := os.Stat(filepath.Join(root, UupdDropinPath)); !os.IsNotExist(err) {
+		t.Errorf("hook written after the timer failed to enable: %v", err)
+	}
+}
+
+// disable is how a user stops remora rebasing the host; the uupd hook drives
+// rebuilds on its own, so it must go too, even when uupd is not detected.
+func TestDisableTriggersRemovesHook(t *testing.T) {
+	root := t.TempDir()
+	if err := InstallUupdHook(root); err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	if err := DisableTriggers(root, recordSystemctl(&calls, "")); err != nil {
+		t.Fatal(err)
+	}
+	assertCalls(t, calls, "disable --now "+TimerName, "daemon-reload")
+	if _, err := os.Stat(filepath.Join(root, UupdDropinPath)); !os.IsNotExist(err) {
+		t.Errorf("uupd hook survived disable: %v", err)
+	}
+}
+
+func TestDisableTriggersTimerFailureKeepsHook(t *testing.T) {
+	root := t.TempDir()
+	if err := InstallUupdHook(root); err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	if err := DisableTriggers(root, recordSystemctl(&calls, "disable")); err == nil {
+		t.Fatal("DisableTriggers = nil, want the timer error")
+	}
+	assertCalls(t, calls, "disable --now "+TimerName)
+	if _, err := os.Stat(filepath.Join(root, UupdDropinPath)); err != nil {
+		t.Errorf("hook touched after the timer failed to disable: %v", err)
+	}
+}
+
+func TestArmUupdHookReloadErrorPropagates(t *testing.T) {
+	root := t.TempDir()
+	var calls []string
+	if err := ArmUupdHook(root, recordSystemctl(&calls, "daemon-reload")); err == nil {
+		t.Fatal("ArmUupdHook = nil, want the reload error")
+	}
+	if _, err := os.Stat(filepath.Join(root, UupdDropinPath)); err != nil {
+		t.Errorf("hook not written before reload: %v", err)
+	}
+}
