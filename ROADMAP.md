@@ -1,6 +1,6 @@
 # remora Roadmap
 
-**Last updated**: 2026-11-16 | **Maintainer**: tuna-os (hanthor)
+**Last updated**: 2026-12-02 | **Maintainer**: tuna-os (hanthor)
 
 ---
 
@@ -18,12 +18,13 @@ for how far that goal has actually been carried today.
 
 ## Current Status
 
-- **Latest release**: v0.4.6 (2026-10-17) — standalone Linux binaries for
+- **Latest release**: v0.4.8 (2026-12-01) — standalone Linux binaries for
   amd64/arm64 + `checksums.txt`, cut automatically by release-please and
   published via goreleaser. Builds on the digest-pinned bases, reproducible
   layers, and no-op rebuilds of v0.3.0 (#27) and the DNF lockfile resolver of
   v0.4.0 (#34). v0.4.4 fixed the dnf rpmdb failure (#98) and v0.4.6 reconciles
-  runtime units with the manifest (#172).
+  runtime units with the manifest (#172). v0.4.7 and v0.4.8 list no user-facing
+  fix or feature in `CHANGELOG.md`: only docs, CI and internal refactors.
 - **Preinstalled**: TunaOS images pin `REMORA_VERSION=v0.4.6` via
   `build_scripts/install-remora.sh` in tuna-os/tunaOS. Renovate bumps that
   version but not the pinned checksums.
