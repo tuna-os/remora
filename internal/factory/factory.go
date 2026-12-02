@@ -151,6 +151,42 @@ func RemoveUupdHook(root string) error {
 	return nil
 }
 
+// ArmUupdHook writes the uupd drop-in under root and reloads systemd so uupd
+// picks it up. init and enable share it.
+func ArmUupdHook(root string, systemctl func(...string) error) error {
+	if err := InstallUupdHook(root); err != nil {
+		return err
+	}
+	return systemctl("daemon-reload")
+}
+
+// EnableTriggers arms every rebuild trigger: the timer always, and the uupd
+// hook when uupd is installed. A timer that cannot be enabled stops the
+// sequence before the hook is written.
+func EnableTriggers(root string, uupd bool, systemctl func(...string) error) error {
+	if err := systemctl("enable", "--now", TimerName); err != nil {
+		return err
+	}
+	if !uupd {
+		return nil
+	}
+	return ArmUupdHook(root, systemctl)
+}
+
+// DisableTriggers disarms every rebuild trigger. The uupd drop-in drives
+// rebuilds independently of the timer, so it is removed whether or not uupd
+// is installed; otherwise uupd keeps rebuilding and rebasing after the user
+// disabled remora.
+func DisableTriggers(root string, systemctl func(...string) error) error {
+	if err := systemctl("disable", "--now", TimerName); err != nil {
+		return err
+	}
+	if err := RemoveUupdHook(root); err != nil {
+		return fmt.Errorf("removing uupd hook: %w", err)
+	}
+	return systemctl("daemon-reload")
+}
+
 // UpdateUnits reconciles units only when remora runtime units are already
 // installed. This keeps generate usable with an isolated --dir while ensuring
 // an initialized host's units continue to follow its manifest.

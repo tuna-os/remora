@@ -17,11 +17,12 @@ concurrency:
 
 jobs:
   test:
-    # release-please PRs get their CI from the workflow_dispatch run that
-    # release-please.yml starts; the pull_request run for the same PR only
-    # ever shows up as a 0-job failure, so skip it. Every other trigger and
-    # every other PR is unaffected.
-    if: github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release-please--')
+    # No job-level `if:` on this job. The branch protection of main requires
+    # the check named `test`, and GitHub counts a job that a condition skips
+    # as passed, so a condition here is a way around the required check.
+    # release-please PRs get their real `test` result from the
+    # workflow_dispatch run that release-please.yml starts on the release
+    # branch; the pull_request run for the same PR is only ever a 0-job run.
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -88,9 +89,7 @@ jobs:
           grep -q 'dnf -y install' "$D/Containerfile"
 
   required-checks:
-    # Skipped together with test on release-please pull_request runs, so the
-    # skipped test result is never judged as a failure.
-    if: always() && (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release-please--'))
+    if: always()
     needs: [test]
     runs-on: ubuntu-26.04
     steps:

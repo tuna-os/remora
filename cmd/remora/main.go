@@ -133,27 +133,10 @@ func run(args []string) error {
 	case "generate":
 		return cmdBuild(dir, false)
 	case "enable":
-		if err := host.Systemctl("enable", "--now", factory.TimerName); err != nil {
-			return err
-		}
-		// Re-arm the uupd hook that `disable` removed, as `init` does.
-		if host.UupdPresent() {
-			if err := factory.InstallUupdHook("/"); err != nil {
-				return err
-			}
-			return host.Systemctl("daemon-reload")
-		}
-		return nil
+		// Re-arms the uupd hook that `disable` removed, as `init` does.
+		return factory.EnableTriggers("/", host.UupdPresent(), host.Systemctl)
 	case "disable":
-		if err := host.Systemctl("disable", "--now", factory.TimerName); err != nil {
-			return err
-		}
-		// The uupd drop-in written by `init` drives rebuilds independently of
-		// the timer, so disabling must remove it too.
-		if err := factory.RemoveUupdHook("/"); err != nil {
-			return fmt.Errorf("removing uupd hook: %w", err)
-		}
-		return host.Systemctl("daemon-reload")
+		return factory.DisableTriggers("/", host.Systemctl)
 	case "status":
 		return cmdStatus(dir)
 	case "shims":
@@ -199,10 +182,7 @@ func cmdInit(dir string) error {
 	}
 	fmt.Printf("installed %s and %s\n", factory.QuadletPath, factory.TimerPath)
 	if host.UupdPresent() {
-		if err := factory.InstallUupdHook("/"); err != nil {
-			return err
-		}
-		if err := host.Systemctl("daemon-reload"); err != nil {
+		if err := factory.ArmUupdHook("/", host.Systemctl); err != nil {
 			return err
 		}
 		fmt.Printf("uupd detected — hooked rebuilds into it (%s);\n"+
