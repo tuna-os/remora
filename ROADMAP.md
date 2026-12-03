@@ -1,6 +1,6 @@
 # remora Roadmap
 
-**Last updated**: 2026-12-02 | **Maintainer**: tuna-os (hanthor)
+**Last updated**: 2026-12-03 | **Maintainer**: tuna-os (hanthor)
 
 ---
 
@@ -82,7 +82,7 @@ currently has the instrument that resolves the tension.
 
 ## Quarterly Goals
 
-### Current Quarter (2026 Q3 Exit & Q4 2026 Focus)
+### Previous Quarter (2026 Q3)
 
 **Theme**: ship, stabilize, and expand customization backends
 
@@ -97,7 +97,7 @@ The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. T
 | Refresh the TunaOS image pin | hanthor | tunaOS#2083 | ✅ Done — v0.4.0 |
 | Resolve runtime-units drift (#17) | hanthor | #17 | ✅ Done — #172 (v0.4.6) |
 
-### Next Quarter (2026 Q4)
+### Current Quarter (2026 Q4)
 
 **Theme**: versioning, alternative backends, and multi-distro coverage
 
@@ -108,6 +108,10 @@ The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. T
 | Build-verified support for a second package-manager family (APT focus), resolver included | tuna-os | *needs a tracker* (#56 closed as a duplicate) | ⬜ Not started |
 | Adoption: remora usage surfaces in an org adoption snapshot | tuna-os | *needs a tracker* | ⬜ Blocked on a decision |
 | Release-cadence + versioning policy documented | tuna-os | #21 | ✅ Done — CONTRIBUTING "Releases" |
+
+### Next Quarter (2027 Q1)
+
+No goals are set for 2027 Q1.
 
 ---
 
