@@ -167,7 +167,10 @@ The full procedure, including recovery when the system will not boot, is in
 3. **Install remora.** Follow the README's Installation section, which
    verifies `checksums.txt` before installing.
 4. **Initialize.** `sudo remora init` creates `/etc/remora`, the quadlet and
-   the timer.
+   the timer. It does not enable the timer. On a host with uupd, it also
+   writes the uupd hook, so every uupd run from now on rebuilds and stages an
+   image from the manifest you are still writing. Run `sudo remora disable`
+   now to keep automation off until step 9.
 5. **Write the manifest.** Run `sudo remora install --no-build PKG...` for your
    layered packages, or edit `/etc/remora/remora.yaml`. Move repository setup
    into `extra_run`, service enablement into `build_files/*.sh`, and config
@@ -179,7 +182,8 @@ The full procedure, including recovery when the system will not boot, is in
    `journalctl -fu remora-build.service`, then reboot into the new
    deployment.
 8. **Verify.** `remora status`, `remora list`, and `sudo bootc status`.
-9. **Turn on automation.** `sudo remora enable`. Optionally `sudo remora shims`.
+9. **Turn on automation.** `sudo remora enable` enables the timer and, on a
+   host with uupd, writes the uupd hook again. Optionally `sudo remora shims`.
 10. **Rehearse the rollback** once, using the runbook, while the system is
     healthy.
 
