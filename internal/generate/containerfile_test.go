@@ -269,3 +269,60 @@ func TestContainerfileLockfileDeterministic(t *testing.T) {
 		t.Error("lockfile rendering is not deterministic")
 	}
 }
+
+func nixManifest() *manifest.Manifest {
+	return &manifest.Manifest{
+		Packages: []string{"htop"},
+		Nix: &manifest.Nix{
+			Nixpkgs:  "github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567",
+			Packages: []string{"ripgrep", "python3Packages.requests"},
+		},
+	}
+}
+
+func TestContainerfileNixLayer(t *testing.T) {
+	out, err := Containerfile(nixManifest(), "quay.io/fedora/fedora-bootc:latest", "dnf", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{
+		"AS nix-build",
+		"@sha256:",
+		"github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567",
+		`"ripgrep" "python3Packages.requests"`,
+		"COPY --from=nix-build /out/ /",
+		"/nix/var/nix/profiles/remora/bin",
+	} {
+		if !strings.Contains(out, w) {
+			t.Errorf("missing %q", w)
+		}
+	}
+	// Nix stage and its COPY must not disturb the invariant: nix stage first,
+	// packages, then Nix COPY, then user scripts.
+	order := []string{"AS nix-build", "FROM quay.io/fedora", "dnf -y install", "COPY --from=nix-build", "/ctx/build_files/*.sh"}
+	last := -1
+	for _, o := range order {
+		i := strings.Index(out, o)
+		if i <= last {
+			t.Fatalf("%q out of order", o)
+		}
+		last = i
+	}
+	// Three base layers plus exactly one for the Nix stage.
+	if n := strings.Count(out, "<<'REMORA_EOF'"); n != 4 {
+		t.Errorf("heredocs = %d, want 4", n)
+	}
+}
+
+func TestContainerfileNoNixByDefault(t *testing.T) {
+	out, err := Containerfile(&manifest.Manifest{Packages: []string{"htop"}}, "b@sha256:aa", "dnf", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "nix") {
+		t.Error("Containerfile mentions nix without a nix: section")
+	}
+	if n := strings.Count(out, "<<'REMORA_EOF'"); n != 3 {
+		t.Errorf("heredocs = %d, want 3", n)
+	}
+}

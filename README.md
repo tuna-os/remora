@@ -145,6 +145,9 @@ extra_run:                # verbatim shell, runs BEFORE package install —
 image: localhost/remora:latest
 schedule: "*-*-* 04:00:00"
 lockfile: true            # omit for auto; false forces installing from the list above
+nix:                      # optional: Nix packages baked into the image
+  nixpkgs: github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567  # must pin a commit
+  packages: [ripgrep, helix]   # attribute paths in that nixpkgs
 ```
 
 - **`build_files/*.sh`** run in lexical order at the end of the build —
@@ -155,6 +158,26 @@ lockfile: true            # omit for auto; false forces installing from the list
   `system_files/etc/sysctl.d/99-tuning.conf`).
 - **`lockfile`** opts out of lockfile resolution (see below). Leave it unset;
   it exists for when resolution misbehaves against a particular base.
+
+### Nix packages
+
+The `nix:` section layers Nix packages next to the distro packages. Nix is not
+a `package_manager` value: it is base-independent and composes with every
+family. The packages are realised into one system profile in a separate,
+digest-pinned build stage and the resulting `/nix` store is copied into the
+image, so `bootc status` sees it and `bootc rollback` unwinds it. The profile
+is at `/nix/var/nix/profiles/remora`, and `/etc/profile.d/remora-nix.sh`
+puts its `bin` on `PATH`.
+
+- The store is **read-only** at runtime. `nix profile install` on the running
+  host cannot work; edit the manifest and rebuild instead.
+- There is no runtime GC. Paths leave the image when a rebuild drops them.
+- `nixpkgs` must name a commit, not a branch. Re-pinning it is a manual edit
+  for now.
+- Editing `packages:` does not rebuild the Nix closure, and editing `nix:`
+  does not rebuild the package layer.
+- The Containerfile gains one more `<<'REMORA_EOF'` heredoc (in the Nix
+  stage) when `nix:` is set; without it the output is unchanged.
 
 ### Examples
 

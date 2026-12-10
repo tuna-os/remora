@@ -121,3 +121,25 @@ func TestSaveBaseKeepsPrevious(t *testing.T) {
 		t.Errorf("base = %q, want img@sha256:bbb", got)
 	}
 }
+
+func TestValidateNix(t *testing.T) {
+	const pin = "github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567"
+	cases := []struct {
+		name string
+		nix  *Nix
+		ok   bool
+	}{
+		{"valid", &Nix{Nixpkgs: pin, Packages: []string{"ripgrep", "python3Packages.requests"}}, true},
+		{"branch not rev", &Nix{Nixpkgs: "github:NixOS/nixpkgs/nixos-unstable", Packages: []string{"ripgrep"}}, false},
+		{"missing pin", &Nix{Packages: []string{"ripgrep"}}, false},
+		{"no packages", &Nix{Nixpkgs: pin}, false},
+		{"metacharacters", &Nix{Nixpkgs: pin, Packages: []string{`x"; rm -rf /`}}, false},
+		{"empty segment", &Nix{Nixpkgs: pin, Packages: []string{"a..b"}}, false},
+	}
+	for _, c := range cases {
+		err := (&Manifest{Nix: c.nix}).Validate()
+		if (err == nil) != c.ok {
+			t.Errorf("%s: err=%v, want ok=%v", c.name, err, c.ok)
+		}
+	}
+}

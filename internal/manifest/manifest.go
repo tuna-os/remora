@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -46,7 +47,29 @@ type Manifest struct {
 	// default where it can work — but it exists as an escape hatch for when
 	// resolution misbehaves against a particular base.
 	Lockfile *bool `yaml:"lockfile,omitempty"`
+	// Nix layers Nix packages onto the image alongside Packages. It is not a
+	// PackageManager value: Nix is base-independent and composes with every
+	// family. Nil means no Nix layer.
+	Nix *Nix `yaml:"nix,omitempty"`
 }
+
+// Nix declares the packages baked into the image's /nix store.
+type Nix struct {
+	// Nixpkgs is the pinned flake reference every package is resolved
+	// against, e.g. github:NixOS/nixpkgs/<40-hex rev>. It must name a
+	// commit, not a branch: the pin is what makes the layer reproducible.
+	Nixpkgs string `yaml:"nixpkgs"`
+	// Packages are attribute paths in Nixpkgs (ripgrep, python3Packages.requests).
+	Packages []string `yaml:"packages"`
+}
+
+var (
+	// nixpkgsPin accepts a flake reference locked to a full commit.
+	nixpkgsPin = regexp.MustCompile(`^github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[0-9a-f]{40}$`)
+	// nixAttrPath is a dotted attribute path. The set is narrower than Nix's
+	// own because the value is interpolated into a build script.
+	nixAttrPath = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*$`)
+)
 
 // Path returns the manifest path inside dir.
 func Path(dir string) string { return filepath.Join(dir, "remora.yaml") }
@@ -137,6 +160,19 @@ func (m *Manifest) Validate() error {
 	for _, p := range m.Packages {
 		if strings.ContainsAny(p, " \t\n'\"`$&|;<>(){}\\") {
 			return fmt.Errorf("package name %q contains shell metacharacters", p)
+		}
+	}
+	if m.Nix != nil {
+		if !nixpkgsPin.MatchString(m.Nix.Nixpkgs) {
+			return fmt.Errorf("nix.nixpkgs must pin a commit, like github:NixOS/nixpkgs/<40-hex rev>, got %q", m.Nix.Nixpkgs)
+		}
+		if len(m.Nix.Packages) == 0 {
+			return fmt.Errorf("nix.packages must list at least one attribute path")
+		}
+		for _, p := range m.Nix.Packages {
+			if !nixAttrPath.MatchString(p) {
+				return fmt.Errorf("nix package %q is not a plain attribute path (letters, digits, _, -, and . only)", p)
+			}
 		}
 	}
 	if m.Image != "" && strings.ContainsAny(m.Image, " \t\n'\"") {
