@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.5.0](https://github.com/tuna-os/remora/compare/v0.4.8...v0.5.0) (2026-12-11)
+
+
+### Features
+
+* add nix section to bake Nix packages into the derived image ([#225](https://github.com/tuna-os/remora/issues/225)) ([49d5bd6](https://github.com/tuna-os/remora/commit/49d5bd6570c27a9dac268bc1330da835d9bac336))
+
+
+### Documentation
+
+* add Hive coexistence guidance for non-Hive agents ([#226](https://github.com/tuna-os/remora/issues/226)) ([29293b1](https://github.com/tuna-os/remora/commit/29293b1404e2cf3676c544aa794dfd91a8bc3b0d))
+* **agents:** coverage is uploaded but rejected, not missing ([#214](https://github.com/tuna-os/remora/issues/214)) ([e81eadc](https://github.com/tuna-os/remora/commit/e81eadc873b2132012b505dbb5b8c8a5abc5c7f1))
+* **migration:** say that init arms the uupd hook before the manifest is written ([#221](https://github.com/tuna-os/remora/issues/221)) ([6842ebf](https://github.com/tuna-os/remora/commit/6842ebf6482d5592ba7a693d00cb642755e1a531))
+* **roadmap:** name v0.4.8 as the latest release ([#215](https://github.com/tuna-os/remora/issues/215)) ([222199c](https://github.com/tuna-os/remora/commit/222199c32d7c286c20b583282dece9ee28de1f93))
+* **roadmap:** relabel quarters now that 2026 Q4 is current ([#218](https://github.com/tuna-os/remora/issues/218)) ([d53afbe](https://github.com/tuna-os/remora/commit/d53afbe82091a832c91ac9915d175e9d68316e44))
+
 ## [0.4.8](https://github.com/tuna-os/remora/compare/v0.4.7...v0.4.8) (2026-12-01)
 
 
