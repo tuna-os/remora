@@ -35,6 +35,8 @@ Never post account credentials or API keys in issues or pull requests.
    go test ./...
    ```
 
+New to the codebase? See [`ARCHITECTURE.md`](ARCHITECTURE.md) for a high-level overview of the package boundaries, CLI entry points, and state lifecycle.
+
 ## Local Validation Workflow
 
 Before submitting a pull request, ensure all local checks pass. You can run the checks using `just` or raw `go` commands:
