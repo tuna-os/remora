@@ -363,6 +363,10 @@ pinned base and stages it again. See
 for the full recovery procedure — stop the automation first, then roll back,
 then find and undo the input that broke.
 
+For diagnosing build failures, inspecting the generated `Containerfile`,
+debugging `podman build` manually, and checking timer logs, see the
+[troubleshooting guide](docs/troubleshooting.md).
+
 ## Building
 
 ```bash
