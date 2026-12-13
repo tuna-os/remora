@@ -191,3 +191,118 @@ func TestCmdRebasePreviousWithoutHistory(t *testing.T) {
 		t.Fatalf("cmdRebase(--previous) error = %v, want missing-history error", err)
 	}
 }
+
+func TestRunRollbackFlagValidation(t *testing.T) {
+	dir := t.TempDir()
+	if err := run([]string{"--dir", dir, "rollback", "extra"}); err == nil {
+		t.Fatal("expected error for positional argument to rollback")
+	}
+	if err := run([]string{"--dir", dir, "rollback", "--clear", "--status"}); err == nil {
+		t.Fatal("expected error when combining --clear and --status")
+	}
+}
+
+func TestRunRollbackStatusAndClear(t *testing.T) {
+	dir := t.TempDir()
+	if err := run([]string{"--dir", dir, "rollback", "--status"}); err != nil {
+		t.Fatalf("rollback --status on empty dir: %v", err)
+	}
+	if err := run([]string{"--dir", dir, "rollback", "--clear"}); err != nil {
+		t.Fatalf("rollback --clear on empty dir: %v", err)
+	}
+
+	if err := manifest.SaveHold(dir, manifest.HoldRecord{
+		DerivedDigest: "sha256:badderived",
+		Base:          "quay.io/fedora/fedora-bootc@sha256:badbase",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"--dir", dir, "rollback", "--status"}); err != nil {
+		t.Fatalf("rollback --status with active hold: %v", err)
+	}
+	if err := run([]string{"--dir", dir, "rollback", "--clear"}); err != nil {
+		t.Fatalf("rollback --clear with active hold: %v", err)
+	}
+	if hold, err := manifest.LoadHold(dir); err != nil || hold != nil {
+		t.Fatalf("hold after --clear = (%+v, %v), want (nil, nil)", hold, err)
+	}
+
+	// Malformed hold fails --status and `status`, and can be cleared via --clear.
+	if err := os.WriteFile(manifest.HoldPath(dir), []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"--dir", dir, "rollback", "--status"}); err == nil {
+		t.Fatal("rollback --status succeeded on malformed hold")
+	}
+	if err := cmdStatus(dir); err == nil {
+		t.Fatal("cmdStatus succeeded on malformed hold")
+	}
+	if err := run([]string{"--dir", dir, "rollback", "--clear"}); err != nil {
+		t.Fatalf("rollback --clear on malformed hold: %v", err)
+	}
+}
+
+func TestCmdApplyHoldAndClearOrdering(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: "quay.io/fedora/fedora-bootc", Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:badbase"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveHold(dir, manifest.HoldRecord{
+		DerivedDigest: "sha256:badderived",
+		Base:          "quay.io/fedora/fedora-bootc@sha256:badbase",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// When held, bootc switch must never be invoked.
+	switchLog := filepath.Join(t.TempDir(), "switch.log")
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	putOnPath(t, "bootc", "#!/bin/sh\necho \"$*\" >> "+switchLog+"\n"+
+		"if [ \"$1\" = \"status\" ]; then\n"+
+		"  echo '{\"status\":{\"booted\":{\"image\":{\"image\":{\"image\":\"localhost/remora:latest\"},\"imageDigest\":\"sha256:good\"}}}}'\n"+
+		"  exit 0\n"+
+		"fi\n"+
+		"exit 0\n")
+	if err := cmdApply(dir, false, ""); err != nil {
+		t.Fatalf("cmdApply while held: %v", err)
+	}
+	if logBytes, _ := os.ReadFile(switchLog); strings.Contains(string(logBytes), "switch") {
+		t.Fatalf("bootc switch called while held: %q", string(logBytes))
+	}
+
+	// When a new image overtakes the hold, a failing bootc switch keeps the hold.
+	if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:newbase"); err != nil {
+		t.Fatal(err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:newderived\n")
+	putOnPath(t, "bootc", "#!/bin/sh\n"+
+		"if [ \"$1\" = \"status\" ]; then\n"+
+		"  echo '{\"status\":{\"booted\":{\"image\":{\"image\":{\"image\":\"localhost/remora:latest\"},\"imageDigest\":\"sha256:good\"}}}}'\n"+
+		"  exit 0\n"+
+		"fi\n"+
+		"exit 1\n")
+	if err := cmdApply(dir, false, ""); err == nil {
+		t.Fatal("cmdApply succeeded when bootc switch failed")
+	}
+	if hold, err := manifest.LoadHold(dir); err != nil || hold == nil {
+		t.Fatalf("hold removed despite failed switch: (%+v, %v)", hold, err)
+	}
+
+	// Once bootc switch succeeds, the hold is cleared.
+	putOnPath(t, "bootc", "#!/bin/sh\n"+
+		"if [ \"$1\" = \"status\" ]; then\n"+
+		"  echo '{\"status\":{\"booted\":{\"image\":{\"image\":{\"image\":\"localhost/remora:latest\"},\"imageDigest\":\"sha256:good\"}}}}'\n"+
+		"  exit 0\n"+
+		"fi\n"+
+		"exit 0\n")
+	if err := cmdApply(dir, false, ""); err != nil {
+		t.Fatalf("cmdApply on new image: %v", err)
+	}
+	if hold, err := manifest.LoadHold(dir); err != nil || hold != nil {
+		t.Fatalf("hold survived successful switch: (%+v, %v)", hold, err)
+	}
+}

@@ -55,8 +55,13 @@ func ResolveBase(dir string, m *manifest.Manifest) (string, error) {
 // UpgradeBase moves the base pin to the digest the registry currently serves
 // for the pinned image name. It returns the previous pin and the new one; the
 // pin file is rewritten only when they differ, so an up-to-date base leaves
-// base.previous naming the last distinct base.
+// base.previous naming the last distinct base. If a rollback hold is active, an
+// unreadable hold fails closed and a held base digest is not re-entered.
 func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err error) {
+	hold, err := manifest.LoadHold(dir)
+	if err != nil {
+		return "", "", fmt.Errorf("reading rollback hold: %w (run `remora rollback --clear` to clear malformed hold state)", err)
+	}
 	old, err = ResolveBase(dir, m)
 	if err != nil {
 		return "", "", err
@@ -68,6 +73,9 @@ func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err err
 	}
 	updated = name + "@" + digest
 	if updated != old {
+		if hold != nil && hold.Base != "" && updated == hold.Base {
+			return "", "", fmt.Errorf("base %s is held by an active rollback (run `remora rollback --clear` to lift)", updated)
+		}
 		if err := manifest.SaveBase(dir, updated); err != nil {
 			return "", "", err
 		}
@@ -94,26 +102,184 @@ func RebaseBase(dir string, m *manifest.Manifest, imageRef string) (string, erro
 	return pinned, nil
 }
 
+// ApplyDecision describes what `remora apply` should do with the locally built
+// image.
+type ApplyDecision struct {
+	Ref        string
+	Noop       bool
+	Held       bool
+	HoldReason string
+	ClearHold  bool
+}
+
 // ApplyPlan decides what `remora apply` switches to. ref is the locally built
 // image pinned to its digest (tag@sha256:...), never a bare tag: bootc must
-// see a distinct target when new content lands under an unchanged tag. noop
-// is true when that digest is already the staged deployment, or the booted
-// one when nothing is staged, so a rebuild that reproduced the same digest
-// does not mint a fresh deployment.
-func ApplyPlan(m *manifest.Manifest) (ref string, noop bool, err error) {
+// see a distinct target when new content lands under an unchanged tag.
+//
+// It skips switching when that digest is already the staged or booted
+// deployment (Noop), or when an active rollback hold or queued bootc rollback
+// rejects the build (Held). Unreadable or malformed hold state fails closed.
+func ApplyPlan(dir string, m *manifest.Manifest) (ApplyDecision, error) {
 	tag := m.ImageTag()
 	digest, err := registry.LocalDigest(tag)
 	if err != nil {
-		return "", false, err
+		return ApplyDecision{}, err
 	}
 	if digest == "" {
-		return "", false, fmt.Errorf("no local image %s — run `remora build` first", tag)
+		return ApplyDecision{}, fmt.Errorf("no local image %s — run `remora build` first", tag)
 	}
-	current, err := bootc.StagedOrBootedDigest()
+	ref := tag + "@" + digest
+
+	hold, err := manifest.LoadHold(dir)
 	if err != nil {
-		return "", false, err
+		return ApplyDecision{}, fmt.Errorf("reading rollback hold: %w (run `remora rollback --clear` to clear malformed hold state)", err)
 	}
-	return tag + "@" + digest, current != "" && current == digest, nil
+
+	status, err := bootc.GetStatus()
+	if err != nil {
+		return ApplyDecision{}, err
+	}
+	if status.RollbackQueued {
+		return ApplyDecision{
+			Ref:        ref,
+			Held:       true,
+			HoldReason: "a bootc rollback is already queued for the next boot",
+		}, nil
+	}
+
+	var currentBase, currentInputs string
+	if hold != nil {
+		currentBase = manifest.LoadBase(dir)
+		currentInputs, err = manifest.InputsDigest(dir, m)
+		if err != nil {
+			return ApplyDecision{}, fmt.Errorf("hashing build inputs: %w", err)
+		}
+		if matched, reason := hold.Matches(digest, currentBase, currentInputs); matched {
+			return ApplyDecision{
+				Ref:        ref,
+				Held:       true,
+				HoldReason: reason,
+			}, nil
+		}
+	}
+
+	current := status.StagedOrBootedDigest()
+	noop := current != "" && current == digest
+	clearHold := false
+	if hold != nil {
+		if !noop {
+			// Switching to a distinct, non-rejected build overtakes the hold.
+			clearHold = true
+		} else if hold.Base != "" && currentBase == hold.Base && hold.ManifestDigest != "" && currentInputs != hold.ManifestDigest {
+			// Manifest inputs changed on the same base and matched the already-booted deployment.
+			clearHold = true
+		}
+	}
+	return ApplyDecision{
+		Ref:       ref,
+		Noop:      noop,
+		ClearHold: clearHold,
+	}, nil
+}
+
+// RollbackResult describes the hold recorded and bootc action taken by Rollback.
+type RollbackResult struct {
+	Record                manifest.HoldRecord
+	ExecutedBootcRollback bool
+	RollbackQueued        bool
+}
+
+// Rollback records a persistent hold against the rejected build identity and
+// invokes `bootc rollback` when needed. The hold is written before mutating
+// bootc state and restored if `bootc rollback` fails.
+func Rollback(dir string, m *manifest.Manifest) (RollbackResult, error) {
+	existing, err := manifest.LoadHold(dir)
+	if err != nil {
+		return RollbackResult{}, fmt.Errorf("existing rollback hold is malformed: %w (run `remora rollback --clear` to clear it first)", err)
+	}
+
+	status, err := bootc.GetStatus()
+	if err != nil {
+		return RollbackResult{}, err
+	}
+	localDigest, _ := registry.LocalDigest(m.ImageTag())
+
+	rejectedDigest, runBootcRollback, err := planRollbackTarget(status, localDigest)
+	if err != nil {
+		return RollbackResult{}, err
+	}
+
+	inputsDigest, err := manifest.InputsDigest(dir, m)
+	if err != nil {
+		return RollbackResult{}, fmt.Errorf("hashing build inputs: %w", err)
+	}
+
+	prevBytes, err := manifest.ReadHoldBytes(dir)
+	if err != nil {
+		return RollbackResult{}, err
+	}
+
+	rec := manifest.HoldRecord{
+		Format:         manifest.HoldFormat,
+		DerivedDigest:  rejectedDigest,
+		Base:           manifest.LoadBase(dir),
+		ManifestDigest: inputsDigest,
+	}
+	if err := manifest.SaveHold(dir, rec); err != nil {
+		return RollbackResult{}, err
+	}
+	// Reload so Created matches what was written.
+	if saved, err := manifest.LoadHold(dir); err == nil && saved != nil {
+		rec = *saved
+	}
+
+	if runBootcRollback {
+		if err := bootc.BootcRollback(); err != nil {
+			restoreHold(dir, existing != nil, prevBytes)
+			return RollbackResult{}, err
+		}
+	}
+
+	return RollbackResult{
+		Record:                rec,
+		ExecutedBootcRollback: runBootcRollback,
+		RollbackQueued:        status.RollbackQueued || runBootcRollback,
+	}, nil
+}
+
+func planRollbackTarget(status bootc.Status, localDigest string) (rejectedDigest string, runBootcRollback bool, err error) {
+	switch {
+	case status.RollbackQueued:
+		if status.Booted != nil && status.Booted.ImageDigest != "" {
+			return status.Booted.ImageDigest, false, nil
+		}
+		if localDigest != "" {
+			return localDigest, false, nil
+		}
+		return "", false, fmt.Errorf("bootc rollback is queued, but no rejected image digest could be determined")
+	case status.Staged == nil && status.Booted != nil && status.Rollback != nil &&
+		localDigest != "" && status.Booted.ImageDigest != localDigest && status.Rollback.ImageDigest == localDigest:
+		// Already rolled back and rebooted onto the good deployment; the
+		// rejected local build now sits in bootc's rollback slot.
+		return status.Rollback.ImageDigest, false, nil
+	case status.Rollback == nil:
+		return "", false, fmt.Errorf("no rollback deployment available in bootc status")
+	case status.Staged != nil && localDigest != "" && status.Staged.ImageDigest == localDigest &&
+		(status.Booted == nil || status.Booted.ImageDigest != localDigest):
+		return status.Staged.ImageDigest, true, nil
+	case status.Booted != nil && status.Booted.ImageDigest != "":
+		return status.Booted.ImageDigest, true, nil
+	default:
+		return "", false, fmt.Errorf("could not determine rejected image digest from bootc status")
+	}
+}
+
+func restoreHold(dir string, hadPrevious bool, prevBytes []byte) {
+	if hadPrevious {
+		_ = manifest.WriteHoldBytes(dir, prevBytes)
+		return
+	}
+	_, _ = manifest.ClearHold(dir)
 }
 
 // ResolvePM selects the package manager belonging to the selected base image.

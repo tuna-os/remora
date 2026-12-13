@@ -49,9 +49,16 @@ Two options, depending on how bad the damage is.
 the last rebase):
 
 ```bash
-sudo bootc rollback
+sudo remora rollback
 sudo systemctl reboot
 ```
+
+`remora rollback` records a persistent hold in `/var/lib/remora/rollback.json`
+(surviving reboots and timer/uupd rebuilds) against the rejected derived digest,
+base pin, and manifest inputs, and queues `bootc rollback`. If you already ran
+`sudo bootc rollback` directly, running `sudo remora rollback` records the hold
+without toggling deployments back. Inspect with `remora rollback --status` or
+clear manually with `sudo remora rollback --clear`.
 
 **Option B — back to the plain base image**, abandoning the local layer
 entirely (the local layer itself is what is broken, or several bad rebuilds
@@ -155,6 +162,7 @@ sudo remora enable               # timer, plus the uupd hook where uupd is insta
 | `/etc/remora/remora.yaml` | Manifest: packages, `extra_run`, image tag, schedule | Persistent |
 | `/etc/remora/base` | Pinned base ref (`image@sha256:…`) actually built FROM | Rewritten by `remora upgrade` / `rebase`; the replaced pin moves to `base.previous` |
 | `/etc/remora/base.previous` | The pin before the last change (one generation) | Rewritten each time the pin moves |
+| `/var/lib/remora/rollback.json` | Persistent hold record for a rolled-back build | Written by `remora rollback`; cleared automatically on switch to a new build or manually via `remora rollback --clear` |
 | `/etc/remora/Containerfile` | Generated; rewritten on every regenerate | Regenerated |
 | `/etc/remora/build_files/`, `system_files/` | Custom scripts and file overlay | Persistent |
 | `/etc/containers/systemd/remora.build` | Quadlet build unit | Rewritten by `remora init` |
