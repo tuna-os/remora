@@ -1,6 +1,7 @@
 package buildplan
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -300,6 +301,71 @@ func TestReconcileUpdatesRuntimeUnitsFromManifest(t *testing.T) {
 	}
 	if got, want := readUnit(factory.TimerPath), factory.Timer(m); got != want {
 		t.Errorf("timer not reconciled from changed schedule:\n got %q\nwant %q", got, want)
+	}
+}
+
+// A command run with another --dir (a test, a CI smoke step, a trial build
+// context) must not take over the units of the state directory the host was
+// initialized with: the scheduled root build would follow it from then on.
+// It gets its build context and a warning that names the directory the units
+// belong to.
+func TestReconcileLeavesUnitsOfAnotherStateDirAlone(t *testing.T) {
+	root := t.TempDir()
+	hostDir := t.TempDir()
+	otherDir := t.TempDir()
+	for _, dir := range []string{hostDir, otherDir} {
+		if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:abc"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reloads := 0
+	reload := func() error {
+		reloads++
+		return nil
+	}
+	host := &manifest.Manifest{PackageManager: "dnf", Schedule: "daily"}
+	if err := Reconcile(hostDir, host, false, true, root, "/usr/bin/remora", reload); err != nil {
+		t.Fatal(err)
+	}
+	wantQuadlet := factory.Quadlet(host, hostDir, "/usr/bin/remora")
+	wantTimer := factory.Timer(host)
+
+	stderr := os.Stderr
+	t.Cleanup(func() { os.Stderr = stderr })
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	other := &manifest.Manifest{PackageManager: "dnf", Image: "localhost/remora:other", Schedule: "weekly"}
+	err = Reconcile(otherDir, other, false, false, root, "/usr/bin/remora", reload)
+	os.Stderr = stderr
+	_ = w.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	warning, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for path, want := range map[string]string{factory.QuadletPath: wantQuadlet, factory.TimerPath: wantTimer} {
+		got, err := os.ReadFile(filepath.Join(root, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("%s was rewritten for another state directory:\n got %q\nwant %q", path, got, want)
+		}
+	}
+	if reloads != 1 {
+		t.Errorf("systemd reloaded %d times, want 1 (the initial install only)", reloads)
+	}
+	if !strings.Contains(string(warning), hostDir) {
+		t.Errorf("no warning names the directory the units belong to (%s): %q", hostDir, warning)
+	}
+	if _, err := os.Stat(filepath.Join(otherDir, "Containerfile")); err != nil {
+		t.Errorf("the other state directory must still get its build context: %v", err)
 	}
 }
 

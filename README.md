@@ -332,7 +332,11 @@ needed on those systems, and no linkage in either direction: it's one
 | `remora shims [--remove]` | Install/remove package-manager interception |
 
 `--no-build` on install/remove/upgrade/rebase edits state without triggering a
-build; `--dir` overrides the state directory (useful for tests/CI).
+build; `--dir` overrides the state directory (useful for tests/CI). The
+installed quadlet and timer follow the state directory that `remora init` set
+them up for. A command given another `--dir` writes the build context of that
+directory. It leaves installed units unchanged and prints a warning that names
+their directory.
 `--apply` and `--soft-reboot auto|required` on `apply` pass through to
 `bootc switch` to reboot immediately.
 
