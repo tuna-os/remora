@@ -1,0 +1,436 @@
+#!/usr/bin/env bash
+# End-to-end test for remora inside a real booted bootc VM (QEMU + OVMF).
+#
+# Installs quay.io/fedora/fedora-bootc onto a disk image, boots it in QEMU,
+# runs remora init + remora install + podman build + bootc switch, reboots into
+# the layered deployment, verifies the package/overlay/build-script artifacts,
+# and asserts that an unchanged rebuild is a real no-op.
+#
+# Requirements on the host:
+#   go, podman, qemu-system-x86_64, OVMF (UEFI CODE+VARS), losetup, blkid,
+#   partprobe, udevadm, ssh, scp, ssh-keygen, jq, truncate, sudo.
+# Hardware KVM (/dev/kvm) is strongly recommended; falls back to TCG if absent.
+
+set -euo pipefail
+
+BASE_IMAGE="${BASE_IMAGE:-quay.io/fedora/fedora-bootc:latest}"
+TEST_PKG="${TEST_PKG:-htop}"
+DISK_SIZE="${DISK_SIZE:-24G}"
+FILESYSTEM="${FILESYSTEM:-xfs}"
+SSH_PORT="${SSH_PORT:-2222}"
+SSH_TIMEOUT_SEC="${SSH_TIMEOUT_SEC:-240}"
+KEEP_WORK_DIR="${KEEP_WORK_DIR:-0}"
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+WORK_DIR="${WORK_DIR:-$(mktemp -d /var/tmp/remora-e2e.XXXXXX)}"
+INSTALL_IMAGE="localhost/remora-e2e-base:latest"
+SSH_KEY="$WORK_DIR/test_key"
+
+LOOP_DEV=""
+MNT_DIR=""
+BOOT_MNT=""
+QEMU_PID=""
+TAIL_PID=""
+
+step() {
+    printf '[e2e %s] %s\n' "$(date -u +%H:%M:%S)" "$*"
+}
+
+die() {
+    printf '[e2e ERROR] %s\n' "$*" >&2
+    exit 1
+}
+
+cleanup() {
+    if [ -n "$TAIL_PID" ]; then
+        kill "$TAIL_PID" 2>/dev/null || true
+    fi
+    if [ -n "$QEMU_PID" ]; then
+        step "Stopping QEMU (PID $QEMU_PID)..."
+        kill "$QEMU_PID" 2>/dev/null || sudo kill "$QEMU_PID" 2>/dev/null || true
+        wait "$QEMU_PID" 2>/dev/null || true
+    fi
+    if [ -n "$BOOT_MNT" ]; then
+        sudo umount "$BOOT_MNT" 2>/dev/null || true
+        sudo rmdir "$BOOT_MNT" 2>/dev/null || true
+    fi
+    if [ -n "$MNT_DIR" ]; then
+        sudo umount "$MNT_DIR" 2>/dev/null || true
+        sudo rmdir "$MNT_DIR" 2>/dev/null || true
+    fi
+    if [ -n "$LOOP_DEV" ]; then
+        step "Detaching loop device $LOOP_DEV..."
+        sudo losetup -d "$LOOP_DEV" 2>/dev/null || true
+    fi
+    if [ "$KEEP_WORK_DIR" = "0" ] && [ -d "$WORK_DIR" ]; then
+        sudo rm -rf "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR" || true
+    fi
+}
+trap cleanup EXIT
+
+find_ovmf() {
+    local pair code vars
+    local -a pairs=(
+        "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
+        "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
+        "/usr/share/edk2/ovmf/OVMF_CODE.fd:/usr/share/edk2/ovmf/OVMF_VARS.fd"
+        "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"
+    )
+    for pair in "${pairs[@]}"; do
+        code="${pair%%:*}"
+        vars="${pair##*:}"
+        if [ -f "$code" ] && [ -f "$vars" ]; then
+            OVMF_CODE="$code"
+            OVMF_VARS_TEMPLATE="$vars"
+            return 0
+        fi
+    done
+    return 1
+}
+
+preflight() {
+    step "Checking host prerequisites..."
+    local cmd
+    for cmd in go podman qemu-system-x86_64 ssh scp ssh-keygen losetup blkid partprobe udevadm jq truncate sudo; do
+        command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
+    done
+    find_ovmf || die "no matched OVMF CODE+VARS firmware pair found"
+    step "Using OVMF CODE=$OVMF_CODE VARS=$OVMF_VARS_TEMPLATE"
+}
+
+pull_with_retries() {
+    local image="$1"
+    local i
+    for i in 1 2 3; do
+        if sudo podman pull "$image"; then
+            return 0
+        fi
+        [ "$i" -lt 3 ] || return 1
+        sleep $((i * 10))
+    done
+}
+
+build_binary() {
+    step "Building static remora binary..."
+    (
+        cd "$REPO_ROOT"
+        CGO_ENABLED=0 go build -o "$WORK_DIR/remora" ./cmd/remora
+    )
+}
+
+prepare_base_image() {
+    step "Pulling $BASE_IMAGE..."
+    pull_with_retries "$BASE_IMAGE" || die "failed to pull $BASE_IMAGE"
+
+    step "Building SSH-enabled base image ($INSTALL_IMAGE)..."
+    local cf="$WORK_DIR/Containerfile.e2e-base"
+    cat > "$cf" <<EOF
+FROM $BASE_IMAGE
+RUN systemctl enable sshd && \\
+    mkdir -p /etc/ssh/sshd_config.d && \\
+    printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/90-e2e.conf && \\
+    systemctl mask bootc-fetch-apply-updates.timer
+EOF
+    sudo podman build --quiet -t "$INSTALL_IMAGE" -f "$cf" "$WORK_DIR"
+}
+
+create_disk() {
+    step "Creating sparse disk image ($DISK_SIZE, $FILESYSTEM)..."
+    rm -f "$SSH_KEY" "$SSH_KEY.pub"
+    ssh-keygen -t ed25519 -N "" -f "$SSH_KEY" >/dev/null
+
+    truncate -s "$DISK_SIZE" "$WORK_DIR/disk.raw"
+    LOOP_DEV=$(sudo losetup --show -f -P "$WORK_DIR/disk.raw")
+    step "Attached $LOOP_DEV"
+
+    sudo podman run --privileged --pid=host --rm \
+        --security-opt label=disable \
+        -v /dev:/dev \
+        -v /var/tmp:/var/tmp \
+        -v /tmp:/tmp \
+        -v "$WORK_DIR":/workspace \
+        "$INSTALL_IMAGE" \
+        bootc install to-disk \
+        --generic-image \
+        --filesystem "$FILESYSTEM" \
+        --root-ssh-authorized-keys /workspace/test_key.pub \
+        "$LOOP_DEV"
+
+    sudo losetup -d "$LOOP_DEV"
+    LOOP_DEV=$(sudo losetup --show -f -P "$WORK_DIR/disk.raw")
+    sudo partprobe "$LOOP_DEV" 2>/dev/null || true
+    sudo udevadm settle 2>/dev/null || true
+
+    BOOT_MNT="$WORK_DIR/mnt-boot"
+    mkdir -p "$BOOT_MNT"
+    local part entries conf patched=0
+    for part in "${LOOP_DEV}"p*; do
+        [ -b "$part" ] || continue
+        sudo mount "$part" "$BOOT_MNT" 2>/dev/null || continue
+        for entries in "$BOOT_MNT/loader/entries" "$BOOT_MNT/boot/loader/entries"; do
+            [ -d "$entries" ] || continue
+            for conf in "$entries"/*.conf; do
+                [ -f "$conf" ] || continue
+                if ! grep -q 'console=ttyS0' "$conf"; then
+                    sudo sed -i 's|^\(options .*\)$|\1 console=ttyS0,115200n8 console=tty0 systemd.log_level=info plymouth.enable=0 systemd.show_status=1|' "$conf"
+                    patched=$((patched + 1))
+                fi
+            done
+        done
+        sudo umount "$BOOT_MNT"
+    done
+    rmdir "$BOOT_MNT"
+    BOOT_MNT=""
+    [ "$patched" -gt 0 ] || die "did not find any BLS entries to patch on $LOOP_DEV"
+    step "Patched $patched BLS entry/entries for serial console output."
+
+    sudo losetup -d "$LOOP_DEV"
+    LOOP_DEV=""
+}
+
+vm_ssh() {
+    ssh -i "$SSH_KEY" -p "$SSH_PORT" \
+        -o BatchMode=yes \
+        -o ConnectTimeout=3 \
+        -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR \
+        root@localhost "$@"
+}
+
+vm_scp() {
+    scp -i "$SSH_KEY" -P "$SSH_PORT" \
+        -o BatchMode=yes \
+        -o ConnectTimeout=3 \
+        -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR \
+        "$@"
+}
+
+start_vm() {
+    local vars="$WORK_DIR/ovmf_vars.fd"
+    cp "$OVMF_VARS_TEMPLATE" "$vars"
+    chmod u+w "$vars"
+    truncate -s "$(stat -c %s "$OVMF_CODE")" "$vars"
+
+    local kvm_flag="" cpu_flag="-cpu max"
+    if [ -e /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+        kvm_flag="-enable-kvm"
+        cpu_flag="-cpu host"
+        step "Launching QEMU with KVM acceleration..."
+    else
+        step "Launching QEMU without KVM (/dev/kvm unavailable or not writable; using TCG)..."
+    fi
+
+    : > "$WORK_DIR/qemu.log"
+    # shellcheck disable=SC2086
+    qemu-system-x86_64 \
+        -machine q35 \
+        -m 4096 \
+        -smp 2 \
+        -nographic \
+        $kvm_flag \
+        $cpu_flag \
+        -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+        -drive if=pflash,format=raw,file="$vars" \
+        -drive file="$WORK_DIR/disk.raw",format=raw,if=virtio \
+        -netdev user,id=n1,hostfwd=tcp::"$SSH_PORT"-:22 \
+        -device virtio-net-pci,netdev=n1 \
+        < /dev/null > "$WORK_DIR/qemu.log" 2>&1 &
+    QEMU_PID=$!
+
+    tail -F -q -n 0 --pid="$QEMU_PID" "$WORK_DIR/qemu.log" 2>/dev/null \
+        | sed -u 's/\x1b\[[0-9;]*[a-zA-Z]//g' \
+        | grep --line-buffered -E '\[FAILED\]|Failed to start|Kernel panic|emergency|Welcome to|Booting|sshd' \
+        | awk '{ print "[vm] " $0; fflush() }' &
+    TAIL_PID=$!
+}
+
+wait_for_ssh() {
+    local label="$1"
+    local prev_boot_id="${2:-}"
+    local start=$SECONDS
+    local attempt=0
+    local boot_id=""
+
+    while [ $((SECONDS - start)) -le "$SSH_TIMEOUT_SEC" ]; do
+        if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            echo "=== QEMU serial log tail ===" >&2
+            tail -n 100 "$WORK_DIR/qemu.log" >&2 || true
+            die "QEMU exited unexpectedly while waiting for $label"
+        fi
+        if boot_id=$(vm_ssh "cat /proc/sys/kernel/random/boot_id" 2>/dev/null) && [ -n "$boot_id" ]; then
+            if [ -z "$prev_boot_id" ] || [ "$boot_id" != "$prev_boot_id" ]; then
+                step "$label ready after $((SECONDS - start))s (boot_id=$boot_id)"
+                if [ -n "$TAIL_PID" ]; then
+                    kill "$TAIL_PID" 2>/dev/null || true
+                    TAIL_PID=""
+                fi
+                printf '%s' "$boot_id" > "$WORK_DIR/last_boot_id"
+                return 0
+            fi
+        fi
+        attempt=$((attempt + 1))
+        if [ $((attempt % 5)) -eq 0 ]; then
+            step "Waiting for $label ($((SECONDS - start))s elapsed)..."
+        fi
+        sleep 3
+    done
+
+    echo "=== QEMU serial log tail ===" >&2
+    tail -n 100 "$WORK_DIR/qemu.log" >&2 || true
+    die "timed out waiting for $label after ${SSH_TIMEOUT_SEC}s"
+}
+
+run_vm_tests() {
+    local boot_id_1 boot_id_2
+
+    wait_for_ssh "initial VM boot"
+    boot_id_1=$(cat "$WORK_DIR/last_boot_id")
+
+    step "Installing remora binary into VM..."
+    vm_scp "$WORK_DIR/remora" root@localhost:/usr/local/bin/remora
+    vm_ssh "chmod 0755 /usr/local/bin/remora && remora --help >/dev/null"
+
+    step "Pre-pulling base image inside VM (with retries)..."
+    vm_ssh bash -s -- "$BASE_IMAGE" <<'EOF'
+set -euo pipefail
+base="$1"
+for i in 1 2 3; do
+    podman pull "$base" && exit 0
+    [ "$i" -lt 3 ] || exit 1
+    sleep $((i * 10))
+done
+EOF
+
+    step "Initializing /etc/remora and staging overlay + build script..."
+    vm_ssh bash -s -- "$BASE_IMAGE" <<'EOF'
+set -euo pipefail
+base="$1"
+mkdir -p /etc/remora
+cat > /etc/remora/remora.yaml <<YAML
+base: ${base}
+packages: []
+YAML
+remora init
+
+test -s /etc/remora/base
+grep -q "^${base}@sha256:" /etc/remora/base
+grep -q "^FROM ${base}@sha256:" /etc/remora/Containerfile
+test -f /etc/containers/systemd/remora.build
+test -f /etc/systemd/system/remora-build.timer
+
+mkdir -p /etc/remora/system_files/etc/ssh/sshd_config.d
+printf 'PermitRootLogin prohibit-password\n' > /etc/remora/system_files/etc/ssh/sshd_config.d/90-e2e.conf
+printf 'remora-e2e-overlay-ok\n' > /etc/remora/system_files/etc/remora-e2e-marker
+
+mkdir -p /etc/remora/build_files
+cat > /etc/remora/build_files/10-e2e.sh <<'SCRIPT'
+#!/usr/bin/env bash
+set -euo pipefail
+systemctl enable sshd
+systemctl mask bootc-fetch-apply-updates.timer
+printf 'remora-e2e-buildfile-ok\n' > /usr/share/remora-e2e-buildfile
+SCRIPT
+chmod 0755 /etc/remora/build_files/10-e2e.sh
+EOF
+
+    step "Running remora install $TEST_PKG (build + bootc switch)..."
+    if ! vm_ssh "remora install $TEST_PKG"; then
+        vm_ssh "journalctl -u remora-build.service --no-pager || true; cat /etc/remora/Containerfile || true" >&2 || true
+        die "remora install $TEST_PKG failed"
+    fi
+
+    step "Verifying staged deployment before reboot..."
+    local staged_digest
+    staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'
+set -euo pipefail
+pkg="$1"
+remora list | grep -qx "$pkg"
+remora status | grep -q 'localhost/remora:latest'
+bootc status --json | jq -e '
+    .status.staged != null and
+    .status.staged.image.image.image == "localhost/remora:latest" and
+    .status.staged.image.image.transport == "containers-storage"
+' >/dev/null
+local_digest=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
+staged_digest=$(bootc status --json | jq -r '.status.staged.image.imageDigest')
+test -n "$local_digest"
+test "$local_digest" = "$staged_digest"
+printf '%s' "$staged_digest"
+EOF
+    )
+    step "Staged deployment digest: $staged_digest"
+
+    step "Rebooting VM into layered remora image..."
+    vm_ssh "systemctl reboot" || true
+    sleep 5
+    wait_for_ssh "post-switch VM boot" "$boot_id_1"
+    boot_id_2=$(cat "$WORK_DIR/last_boot_id")
+    [ "$boot_id_1" != "$boot_id_2" ] || die "boot_id did not change across reboot"
+
+    step "Verifying booted layered deployment, package, overlay, and build script..."
+    vm_ssh bash -s -- "$TEST_PKG" "$staged_digest" <<'EOF'
+set -euo pipefail
+pkg="$1"
+expected_digest="$2"
+
+bootc status --json | jq -e --arg d "$expected_digest" '
+    .status.booted.image.image.image == "localhost/remora:latest" and
+    .status.booted.image.image.transport == "containers-storage" and
+    .status.booted.image.imageDigest == $d and
+    .status.staged == null
+' >/dev/null
+
+rpm -q "$pkg"
+command -v "$pkg" >/dev/null
+test "$(cat /etc/remora-e2e-marker)" = "remora-e2e-overlay-ok"
+test "$(cat /usr/share/remora-e2e-buildfile)" = "remora-e2e-buildfile-ok"
+remora status | grep -q 'localhost/remora:latest'
+EOF
+
+    step "Verifying no-op rebuild invariant on booted host..."
+    vm_ssh bash <<'EOF'
+set -euo pipefail
+base_before=$(cat /etc/remora/base)
+digest_before=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
+
+remora build
+
+base_after=$(cat /etc/remora/base)
+digest_after=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
+if [ "$base_before" = "$base_after" ]; then
+    test "$digest_before" = "$digest_after"
+    bootc status --json | jq -e '.status.staged == null' >/dev/null
+else
+    echo "Upstream base moved mid-run ($base_before -> $base_after); skipping no-op digest equality check"
+fi
+EOF
+
+    step "Verifying remora enable / disable timer lifecycle..."
+    vm_ssh bash <<'EOF'
+set -euo pipefail
+remora enable
+test "$(systemctl is-enabled remora-build.timer)" = "enabled"
+remora disable
+test "$(systemctl is-enabled remora-build.timer)" = "disabled"
+EOF
+
+    step "Powering off VM..."
+    vm_ssh "systemctl poweroff" || true
+    wait "$QEMU_PID" 2>/dev/null || true
+    QEMU_PID=""
+}
+
+main() {
+    preflight
+    build_binary
+    prepare_base_image
+    create_disk
+    start_vm
+    run_vm_tests
+    step "All remora VM E2E assertions passed."
+}
+
+main "$@"

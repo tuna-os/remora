@@ -67,9 +67,10 @@ currently has the instrument that resolves the tension.
 
 | Priority | Item | Tracking | Status |
 |----------|------|----------|--------|
-| P0 | A build tier in CI: one real `podman build` against a bootc base, plus a rebuild asserting the digest is stable | #55, #53 | 🔴 Open — no build runs today |
+| P0 | A build tier in CI: one real `podman build` against a bootc base, plus a rebuild asserting the digest is stable | #55 | 🔴 Open — no build runs today |
 | P1 | Provider architecture decoupling & package-less base support (sysext/confext backends for Dakota/Tromsø) | #82, #111 | 🟡 Design merged in #82; scope lock open in #111; no backend code yet |
 | P1 | Second package-manager family carried to full support (resolver + build-verified). apt is the strategic pick — it is the other family the org ships infrastructure for (tuna-os/debian-copr) | *needs a tracker* — #56 closed as a duplicate on 2026-11-10 without naming a successor | ⬜ Not started — needs maintainer sequencing |
+| ~~P2~~ | ~~Full VM boot E2E test exercising `bootc switch` end to end~~ — QEMU/KVM E2E suite in `tests/e2e/` and `.github/workflows/e2e.yml` | #53 | ✅ Done |
 | ~~P0~~ | ~~`remora build` fails on dnf bases — rpmdb on overlayfs~~ — the generator copies the rpmdb up before install | #44, #98 | ✅ Done — v0.4.4 |
 | ~~P1~~ | ~~Runtime units drift from the manifest after initialization~~ — reconciled with the manifest | #17, #172 | ✅ Done — v0.4.6 |
 | ~~P0~~ | ~~Update `REMORA_VERSION` in tunaOS so images receive the digest-pinned rebase fix~~ — TunaOS now pins v0.4.0 | tunaOS#2083 | ✅ Done |
