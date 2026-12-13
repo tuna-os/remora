@@ -259,11 +259,16 @@ func TestReconcileUpdatesRuntimeUnitsFromManifest(t *testing.T) {
 		Image:          "localhost/remora:first",
 		Schedule:       "daily",
 	}
+	checkRootExe := func(exe string) error {
+		return factory.CheckExecutableWith(exe, func(string) (uint32, os.FileMode, error) {
+			return 0, 0o755, nil
+		})
+	}
 	reloads := 0
 	installUnits := true
 	reconcile := func() {
 		t.Helper()
-		if err := Reconcile(dir, m, false, installUnits, root, "/usr/bin/remora", func() error {
+		if err := Reconcile(dir, m, false, installUnits, root, "/usr/bin/remora", checkRootExe, func() error {
 			reloads++
 			return nil
 		}); err != nil {
@@ -483,4 +488,176 @@ func TestRebaseBaseRegistryFailureWritesNothing(t *testing.T) {
 	if got := manifest.LoadBase(dir); got != old {
 		t.Errorf("pin = %q, want it unchanged %q", got, old)
 	}
+}
+
+func TestReconcileExecutableOwnership(t *testing.T) {
+	setupDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:abc"); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	type meta struct {
+		uid  uint32
+		mode os.FileMode
+	}
+	makeCheck := func(entries map[string]meta) func(string) error {
+		return func(exe string) error {
+			return factory.CheckExecutableWith(exe, func(path string) (uint32, os.FileMode, error) {
+				e, ok := entries[path]
+				if !ok {
+					return 0, 0, os.ErrNotExist
+				}
+				return e.uid, e.mode, nil
+			})
+		}
+	}
+
+	t.Run("refuses untrusted executable and leaves existing units unchanged", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			exe     string
+			entries map[string]meta
+		}{
+			{
+				name: "executable not owned by root",
+				exe:  "/home/alice/Downloads/remora",
+				entries: map[string]meta{
+					"/":                            {0, os.ModeDir | 0o755},
+					"/home":                        {0, os.ModeDir | 0o755},
+					"/home/alice":                  {1000, os.ModeDir | 0o755},
+					"/home/alice/Downloads":        {1000, os.ModeDir | 0o755},
+					"/home/alice/Downloads/remora": {1000, 0o755},
+				},
+			},
+			{
+				name: "executable writable by others",
+				exe:  "/usr/local/bin/remora",
+				entries: map[string]meta{
+					"/":                     {0, os.ModeDir | 0o755},
+					"/usr":                  {0, os.ModeDir | 0o755},
+					"/usr/local":            {0, os.ModeDir | 0o755},
+					"/usr/local/bin":        {0, os.ModeDir | 0o755},
+					"/usr/local/bin/remora": {0, 0o757},
+				},
+			},
+			{
+				name: "root-owned directory inside non-root home",
+				exe:  "/home/alice/rootdir/remora",
+				entries: map[string]meta{
+					"/":                          {0, os.ModeDir | 0o755},
+					"/home":                      {0, os.ModeDir | 0o755},
+					"/home/alice":                {1000, os.ModeDir | 0o755},
+					"/home/alice/rootdir":        {0, os.ModeDir | 0o755},
+					"/home/alice/rootdir/remora": {0, 0o755},
+				},
+			},
+			{
+				name: "ancestor directory writable by others",
+				exe:  "/tmp/remora-bin/remora",
+				entries: map[string]meta{
+					"/":                      {0, os.ModeDir | 0o755},
+					"/tmp":                   {0, os.ModeDir | os.ModeSticky | 0o777},
+					"/tmp/remora-bin":        {0, os.ModeDir | 0o755},
+					"/tmp/remora-bin/remora": {0, 0o755},
+				},
+			},
+		}
+
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				dir := setupDir(t)
+				root := t.TempDir()
+				quadletPath := filepath.Join(root, factory.QuadletPath)
+				timerPath := filepath.Join(root, factory.TimerPath)
+				for p, content := range map[string]string{
+					quadletPath: "original-quadlet\n",
+					timerPath:   "original-timer\n",
+				} {
+					if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				reloaded := false
+				m := &manifest.Manifest{PackageManager: "dnf", Image: "localhost/remora:updated"}
+				err := Reconcile(dir, m, false, true, root, c.exe, makeCheck(c.entries), func() error {
+					reloaded = true
+					return nil
+				})
+				if err == nil {
+					t.Fatalf("Reconcile(%q) = nil, want error", c.exe)
+				}
+				if !strings.Contains(err.Error(), c.exe) || !strings.Contains(err.Error(), "sudo install -m 0755 remora /usr/local/bin/remora") {
+					t.Errorf("error %q missing executable path or install command", err.Error())
+				}
+				if reloaded {
+					t.Error("reload must not run on refusal")
+				}
+				if got, err := os.ReadFile(quadletPath); err != nil || string(got) != "original-quadlet\n" {
+					t.Errorf("quadlet changed on refusal: %q, err=%v", got, err)
+				}
+				if got, err := os.ReadFile(timerPath); err != nil || string(got) != "original-timer\n" {
+					t.Errorf("timer changed on refusal: %q, err=%v", got, err)
+				}
+			})
+		}
+	})
+
+	t.Run("accepts root:staff 2775 directory on path", func(t *testing.T) {
+		dir := setupDir(t)
+		root := t.TempDir()
+		m := &manifest.Manifest{PackageManager: "dnf", Image: "localhost/remora:latest"}
+		check := makeCheck(map[string]meta{
+			"/":                     {0, os.ModeDir | 0o755},
+			"/usr":                  {0, os.ModeDir | 0o755},
+			"/usr/local":            {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin":        {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin/remora": {0, 0o755},
+		})
+		reloaded := false
+		if err := Reconcile(dir, m, false, true, root, "/usr/local/bin/remora", check, func() error {
+			reloaded = true
+			return nil
+		}); err != nil {
+			t.Fatalf("Reconcile with root:staff 2775 dir failed: %v", err)
+		}
+		if !reloaded {
+			t.Error("expected reload after writing units")
+		}
+		got, err := os.ReadFile(filepath.Join(root, factory.QuadletPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := factory.Quadlet(m, dir, "/usr/local/bin/remora"); string(got) != want {
+			t.Errorf("quadlet mismatch:\n got %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("isolated dir without installed units leaves unprivileged generate working", func(t *testing.T) {
+		dir := setupDir(t)
+		root := t.TempDir()
+		m := &manifest.Manifest{PackageManager: "dnf"}
+		check := makeCheck(map[string]meta{
+			"/":                  {0, os.ModeDir | 0o755},
+			"/home":              {0, os.ModeDir | 0o755},
+			"/home/alice":        {1000, os.ModeDir | 0o755},
+			"/home/alice/remora": {1000, 0o755},
+		})
+		if err := Reconcile(dir, m, false, false, root, "/home/alice/remora", check, func() error {
+			t.Fatal("reload must not run when no units are installed")
+			return nil
+		}); err != nil {
+			t.Fatalf("Reconcile with isolated dir and no units = %v, want nil", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, factory.QuadletPath)); !os.IsNotExist(err) {
+			t.Errorf("quadlet should not be created: %v", err)
+		}
+	})
 }

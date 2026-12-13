@@ -135,7 +135,9 @@ func ResolvePM(m *manifest.Manifest, base string) (string, error) {
 // state: build context, quadlet, and timer. installUnits creates runtime units
 // during initialization; later reconciliations update installed units. The
 // default state directory always restores missing units on a managed host.
-func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, root, exe string, reload func() error) error {
+// checkExe validates the executable path recorded in the quadlet before any
+// unit is written (nil uses factory.CheckExecutable).
+func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, root, exe string, checkExe func(string) error, reload func() error) error {
 	base, err := ResolveBase(dir, m)
 	if err != nil {
 		return err
@@ -160,9 +162,9 @@ func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, ro
 	fmt.Printf("generated %s/Containerfile (base=%s, pm=%s, %d packages, %s)\n",
 		dir, base, pm, len(m.Packages), how)
 	if installUnits || dir == manifest.DefaultDir {
-		return factory.InstallUnits(m, dir, root, exe, reload)
+		return factory.InstallUnits(m, dir, root, exe, checkExe, reload)
 	}
-	return factory.UpdateUnits(m, dir, root, exe, reload)
+	return factory.UpdateUnits(m, dir, root, exe, checkExe, reload)
 }
 
 // ResolveLock creates a fresh lockfile or clears stale lock state on fallback.
