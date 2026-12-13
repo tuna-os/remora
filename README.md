@@ -277,11 +277,11 @@ yesterday's. With a lockfile the cache key is the *resolved set*: nothing
 changed upstream ⇒ byte-identical lockfile ⇒ the `COPY` hits cache ⇒ identical
 image digest ⇒ `remora apply` skips the rebase entirely.
 
-Today this is implemented for **dnf**, using
-[`dnf5 manifest`](https://github.com/rpm-software-management/dnf5)
-(`dnf5-plugin-manifest`). Resolution runs in a container started from the base
-image, never on the host — the base image's repositories and installed set are
-what the build will actually see.
+Today this is implemented for **dnf** (using
+[`dnf5 manifest`](https://github.com/rpm-software-management/dnf5) /
+`dnf5-plugin-manifest`) and **apt** (using `apt-get` simulation). Resolution
+runs in a container started from the base image, never on the host — the base
+image's repositories and installed set are what the build will actually see.
 
 It is entirely best-effort. If podman is missing, the plugin is not installed
 in the base image, or resolution fails, remora falls back to installing from

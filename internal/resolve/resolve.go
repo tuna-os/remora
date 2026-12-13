@@ -51,6 +51,8 @@ func For(pmName string) (Resolver, bool) {
 	switch pmName {
 	case "dnf":
 		return dnfResolver{}, true
+	case "apt":
+		return aptResolver{}, true
 	}
 	return nil, false
 }

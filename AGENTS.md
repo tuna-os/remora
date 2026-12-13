@@ -47,9 +47,9 @@ an old package set indefinitely and the Containerfile `COPY`s a file
 generation never vouched for.
 
 Resolution itself is **best-effort by contract**. `Resolver.Available` is
-expected to return false routinely — no podman, no `dnf5-plugin-manifest` in
-the base image — and callers must fall back to the plain install path rather
-than failing the build.
+expected to return false routinely — no podman, no `dnf5-plugin-manifest` or
+`apt-get` / dpkg status in the base image — and callers must fall back to the
+plain install path rather than failing the build.
 
 ## Checks
 
@@ -58,9 +58,12 @@ just check      # gofmt -l must be empty, go vet ./..., go test ./... -count=1
 go build ./...
 ```
 
-`ci.yml` runs exactly that plus `golangci-lint` and the three smoke blocks,
-and gates on a `required-checks` job with `if: always()`, so a skipped or
-cancelled `test` job reports failure rather than an absent check.
+`ci.yml` runs exactly that plus `golangci-lint`, the three smoke blocks, and
+the `build-apt` job (which runs a real `podman build --timestamp 0` against
+`ghcr.io/tuna-os/flounder:base`, exercises the `apt` lockfile resolver, and
+asserts rebuild digest stability), and gates on a `required-checks` job with
+`if: always()`, so a skipped or cancelled job reports failure rather than an
+absent check.
 
 `golangci-lint` (configured by `.golangci.yml`, version pinned in `ci.yml`) is
 the one CI check `just check` does not cover — `just lint` is `go vet` alone.

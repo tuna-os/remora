@@ -215,10 +215,11 @@ func TestResolveLockClearsStaleLockfileOnEveryFallback(t *testing.T) {
 	}{
 		{"no packages", &manifest.Manifest{}, "dnf"},
 		{"explicitly disabled", &manifest.Manifest{Packages: []string{"htop"}, Lockfile: boolPtr(false)}, "dnf"},
-		{"package manager has no resolver", &manifest.Manifest{Packages: []string{"htop"}}, "apt"},
-		// dnf with no reachable podman/base: Available() fails, so this
+		{"package manager has no resolver", &manifest.Manifest{Packages: []string{"htop"}}, "zypper"},
+		// dnf/apt with no reachable podman/base: Available() fails, so this
 		// falls back too rather than failing the build.
-		{"resolver unavailable", &manifest.Manifest{Packages: []string{"htop"}}, "dnf"},
+		{"dnf resolver unavailable", &manifest.Manifest{Packages: []string{"htop"}}, "dnf"},
+		{"apt resolver unavailable", &manifest.Manifest{Packages: []string{"htop"}}, "apt"},
 	}
 	for _, c := range cases {
 		dir := t.TempDir()

@@ -7,12 +7,14 @@ import (
 )
 
 func TestForKnownPackageManagers(t *testing.T) {
-	if _, ok := For("dnf"); !ok {
-		t.Error("dnf should have a resolver")
+	for _, pm := range []string{"dnf", "apt"} {
+		if _, ok := For(pm); !ok {
+			t.Errorf("%s should have a resolver", pm)
+		}
 	}
 	// The rest install from the spec list until they grow a resolver;
 	// claiming one that does not exist would emit a COPY for a missing file.
-	for _, pm := range []string{"apt", "zypper", "pacman", "portage", "apk", "nonsense"} {
+	for _, pm := range []string{"zypper", "pacman", "portage", "apk", "nonsense"} {
 		if _, ok := For(pm); ok {
 			t.Errorf("%s unexpectedly reports a resolver", pm)
 		}
