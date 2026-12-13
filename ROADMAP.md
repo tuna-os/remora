@@ -1,6 +1,6 @@
 # remora Roadmap
 
-**Last updated**: 2026-12-03 | **Maintainer**: tuna-os (hanthor)
+**Last updated**: 2026-12-13 | **Maintainer**: tuna-os (hanthor)
 
 ---
 
@@ -106,7 +106,7 @@ The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. T
 | Decoupled provider architecture & package-less base image support (sysext/confext backends) | tuna-os | #111 | ⬜ Scope lock open |
 | Implement Phase 1 provider decoupling & sysext output generation | tuna-os | #82; implementation *needs a tracker* | ⬜ Not started — #91 tracked only the roadmap entry |
 | Build-verified support for a second package-manager family (APT focus), resolver included | tuna-os | *needs a tracker* (#56 closed as a duplicate) | ⬜ Not started |
-| Adoption: remora usage surfaces in an org adoption snapshot | tuna-os | *needs a tracker* | ⬜ Blocked on a decision |
+| Adoption: remora usage surfaces in an org adoption snapshot | tuna-os | #110 | 🟡 Decision recorded — measure from public signals only (release download counts, TunaOS image pins); no in-tool telemetry (drop from Q4 if not enough) |
 | Release-cadence + versioning policy documented | tuna-os | #21 | ✅ Done — CONTRIBUTING "Releases" |
 
 ### Next Quarter (2027 Q1)
