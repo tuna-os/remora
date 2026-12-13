@@ -45,6 +45,9 @@ jobs:
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: ./coverage.out
+          # Empty until the CODECOV_TOKEN repository secret exists, which is
+          # an owner-only step; behaviour is unchanged while it is unset.
+          token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
       - name: Smoke generated project without a bootc host
         run: |
