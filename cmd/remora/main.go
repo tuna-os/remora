@@ -8,7 +8,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,6 +51,7 @@ Flags:
   --remove             With shims: uninstall the shims
   --apply              With apply/build: reboot immediately after switching
   --soft-reboot MODE   With apply/build: soft reboot, MODE is auto or required
+  --verbose            Emit structured diagnostic logs to stderr
 
 The base image remora builds FROM is pinned to a digest in /etc/remora/base,
 so rebuilds are reproducible; 'remora upgrade' is what moves the pin.
@@ -70,12 +73,21 @@ func main() {
 	}
 }
 
+func configureLogging(verbose bool) {
+	level := slog.LevelWarn
+	if verbose {
+		level = slog.LevelDebug
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+}
+
 func run(args []string) error {
 	dir := manifest.DefaultDir
 	noBuild := false
 	removeFlag := false
 	applyFlag := false
 	softReboot := ""
+	verbose := false
 	var rest []string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -100,6 +112,8 @@ func run(args []string) error {
 			if softReboot != "auto" && softReboot != "required" {
 				return fmt.Errorf("--soft-reboot must be auto or required, got %q", softReboot)
 			}
+		case "--verbose":
+			verbose = true
 		case "-h", "--help", "help":
 			fmt.Println(usage)
 			return nil
@@ -107,6 +121,7 @@ func run(args []string) error {
 			rest = append(rest, args[i])
 		}
 	}
+	configureLogging(verbose)
 	if len(rest) == 0 {
 		fmt.Println(usage)
 		return nil
@@ -168,7 +183,7 @@ func reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool) er
 
 func cmdInit(dir string) error {
 	m, err := manifest.Load(dir)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		m = &manifest.Manifest{Packages: []string{}}
 		if err := m.Save(dir); err != nil {
 			return err
@@ -183,7 +198,7 @@ func cmdInit(dir string) error {
 	fmt.Printf("installed %s and %s\n", factory.QuadletPath, factory.TimerPath)
 	if host.UupdPresent() {
 		if err := factory.ArmUupdHook("/", host.Systemctl); err != nil {
-			return err
+			return fmt.Errorf("arming uupd hook: %w", err)
 		}
 		fmt.Printf("uupd detected — hooked rebuilds into it (%s);\n"+
 			"uupd's schedule and reboot handling now drive updates, no separate timer needed\n",
@@ -200,7 +215,7 @@ Next steps:
 func cmdModify(dir string, add, remove []string, noBuild bool) error {
 	m, err := manifest.Load(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("no manifest at %s — run `remora init` first", manifest.Path(dir))
 		}
 		return err
@@ -258,7 +273,11 @@ func cmdBuild(dir string, build bool) error {
 
 func startBuild() error {
 	fmt.Println("starting", factory.ServiceName, "(follow with: journalctl -fu "+factory.ServiceName+")")
-	return host.Systemctl("start", factory.ServiceName)
+	slog.Debug("starting build service", "phase", "build.start", "service", factory.ServiceName)
+	if err := host.Systemctl("start", factory.ServiceName); err != nil {
+		return fmt.Errorf("starting build service %s: %w", factory.ServiceName, err)
+	}
+	return nil
 }
 
 func cmdShims(dir string, remove bool) error {
@@ -267,10 +286,13 @@ func cmdShims(dir string, remove bool) error {
 		for _, p := range removed {
 			fmt.Println("removed", p)
 		}
-		return err
+		if err != nil {
+			return fmt.Errorf("removing shims: %w", err)
+		}
+		return nil
 	}
 	m, err := manifest.Load(dir)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	pm := ""
@@ -280,7 +302,7 @@ func cmdShims(dir string, remove bool) error {
 	if pm == "" {
 		p, err := host.DetectPM()
 		if err != nil {
-			return err
+			return fmt.Errorf("detecting package manager: %w", err)
 		}
 		pm = p
 	}
@@ -288,10 +310,11 @@ func cmdShims(dir string, remove bool) error {
 	for _, p := range installed {
 		fmt.Println("installed", p)
 	}
-	if err == nil {
-		fmt.Println("mutating package commands now redirect to remora; read-only ones pass through")
+	if err != nil {
+		return fmt.Errorf("installing shims: %w", err)
 	}
-	return err
+	fmt.Println("mutating package commands now redirect to remora; read-only ones pass through")
+	return nil
 }
 
 func cmdStatus(dir string) error {

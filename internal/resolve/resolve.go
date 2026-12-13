@@ -17,9 +17,11 @@ package resolve
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 )
 
 // LockFile is the lockfile's name inside the build context. It sits at the
@@ -82,21 +84,41 @@ type dnfResolver struct{}
 
 func (dnfResolver) Name() string { return "dnf5 manifest" }
 
-func (dnfResolver) Available(base string) bool {
+func (d dnfResolver) Available(base string) bool {
+	start := time.Now()
 	if _, err := exec.LookPath("podman"); err != nil {
+		slog.Debug("resolver unavailable: podman not found",
+			"phase", "lock.probe",
+			"resolver", d.Name(),
+			"available", false,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return false
 	}
 	// The plugin is optional and marked experimental upstream, so probe for
 	// the subcommand itself rather than for a dnf5 version.
 	cmd := exec.Command("podman", "run", "--rm", "--entrypoint", "", base,
 		"sh", "-c", "command -v dnf5 >/dev/null 2>&1 && dnf5 manifest --help >/dev/null 2>&1")
-	return cmd.Run() == nil
+	available := cmd.Run() == nil
+	slog.Debug("probed resolver availability",
+		"phase", "lock.probe",
+		"resolver", d.Name(),
+		"available", available,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return available
 }
 
 func (d dnfResolver) Resolve(base, dir string, pkgs []string) error {
 	if len(pkgs) == 0 {
 		return fmt.Errorf("no packages to resolve")
 	}
+	start := time.Now()
+	slog.Debug("resolving package lockfile",
+		"phase", "lock.resolve",
+		"resolver", d.Name(),
+		"packages", len(pkgs),
+	)
 	cache := filepath.Join(CacheDir, "libdnf5")
 	if err := os.MkdirAll(cache, 0o755); err != nil {
 		return fmt.Errorf("creating %s: %w", cache, err)
@@ -110,7 +132,7 @@ func (d dnfResolver) Resolve(base, dir string, pkgs []string) error {
 	// `manifest new` takes its package specs as arguments.
 	out, err := os.MkdirTemp("", "remora-resolve-")
 	if err != nil {
-		return err
+		return fmt.Errorf("creating resolver scratch dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(out) }()
 
@@ -137,6 +159,12 @@ func (d dnfResolver) Resolve(base, dir string, pkgs []string) error {
 	cmd.Stdout = os.Stderr // resolution progress is diagnostics, not output
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
+		slog.Debug("package lockfile resolution failed",
+			"phase", "lock.resolve",
+			"resolver", d.Name(),
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
 		return fmt.Errorf("dnf5 manifest new: %w", err)
 	}
 
@@ -144,7 +172,16 @@ func (d dnfResolver) Resolve(base, dir string, pkgs []string) error {
 	if err != nil {
 		return fmt.Errorf("resolver reported success but wrote no %s: %w", LockFile, err)
 	}
-	return writeAtomic(Path(dir), data)
+	if err := writeAtomic(Path(dir), data); err != nil {
+		return fmt.Errorf("writing lockfile %s: %w", LockFile, err)
+	}
+	slog.Debug("resolved package lockfile",
+		"phase", "lock.resolve",
+		"resolver", d.Name(),
+		"packages", len(pkgs),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
 }
 
 // writeAtomic replaces path in one step, so an interrupted resolution can

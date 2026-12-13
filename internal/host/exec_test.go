@@ -8,6 +8,7 @@ package host
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -50,7 +51,8 @@ func TestSystemctl_Success(t *testing.T) {
 
 func TestSystemctl_Error(t *testing.T) {
 	putOnPath(t, "systemctl", "#!/bin/sh\nexit 1\n")
-	if err := Systemctl("start", "remora-build.timer"); err == nil {
-		t.Fatal("Systemctl with failing systemctl: expected error")
+	err := Systemctl("start", "remora-build.timer")
+	if err == nil || !strings.Contains(err.Error(), "systemctl start") {
+		t.Fatalf("Systemctl with failing systemctl = %v, want systemctl start phase", err)
 	}
 }

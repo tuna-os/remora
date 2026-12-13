@@ -331,10 +331,22 @@ func TestDisableTriggersTimerFailureKeepsHook(t *testing.T) {
 func TestArmUupdHookReloadErrorPropagates(t *testing.T) {
 	root := t.TempDir()
 	var calls []string
-	if err := ArmUupdHook(root, recordSystemctl(&calls, "daemon-reload")); err == nil {
-		t.Fatal("ArmUupdHook = nil, want the reload error")
+	err := ArmUupdHook(root, recordSystemctl(&calls, "daemon-reload"))
+	if err == nil || !strings.Contains(err.Error(), "reloading systemd") {
+		t.Fatalf("ArmUupdHook = %v, want reloading systemd error", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, UupdDropinPath)); err != nil {
 		t.Errorf("hook not written before reload: %v", err)
+	}
+}
+
+func TestTriggerErrorsNamePhase(t *testing.T) {
+	root := t.TempDir()
+	var calls []string
+	if err := EnableTriggers(root, false, recordSystemctl(&calls, "enable")); err == nil || !strings.Contains(err.Error(), "enabling timer") {
+		t.Fatalf("EnableTriggers err = %v, want enabling timer phase", err)
+	}
+	if err := DisableTriggers(root, recordSystemctl(&calls, "disable")); err == nil || !strings.Contains(err.Error(), "disabling timer") {
+		t.Fatalf("DisableTriggers err = %v, want disabling timer phase", err)
 	}
 }

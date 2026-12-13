@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,5 +192,98 @@ func TestCmdRebasePreviousWithoutHistory(t *testing.T) {
 	err := cmdRebase(t.TempDir(), []string{"--previous"}, false)
 	if err == nil || !strings.Contains(err.Error(), "no previous base pin") {
 		t.Fatalf("cmdRebase(--previous) error = %v, want missing-history error", err)
+	}
+}
+
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	origStderr := os.Stderr
+	origLogger := slog.Default()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	defer func() {
+		os.Stderr = origStderr
+		slog.SetDefault(origLogger)
+	}()
+
+	fn()
+
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, r); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String()
+}
+
+func TestRunVerboseEmitsSlogDiagnosticsToStderr(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{
+		Base:           "quay.io/fedora/fedora-bootc@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		PackageManager: "dnf",
+		Packages:       []string{"htop"},
+	}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	quietStderr := captureStderr(t, func() {
+		if err := run([]string{"--dir", dir, "generate"}); err != nil {
+			t.Fatalf("run(generate) = %v", err)
+		}
+	})
+	if strings.Contains(quietStderr, "level=DEBUG") {
+		t.Errorf("default run emitted debug logs to stderr:\n%s", quietStderr)
+	}
+
+	verboseStderr := captureStderr(t, func() {
+		if err := run([]string{"--verbose", "--dir", dir, "generate"}); err != nil {
+			t.Fatalf("run(--verbose generate) = %v", err)
+		}
+	})
+	for _, want := range []string{"level=DEBUG", "phase=manifest.load", "phase=base.resolve", "phase=context.generate", "phase=reconcile"} {
+		if !strings.Contains(verboseStderr, want) {
+			t.Errorf("--verbose stderr missing %q:\n%s", want, verboseStderr)
+		}
+	}
+}
+
+func TestCmdModifyMissingManifestStillSuggestsInit(t *testing.T) {
+	err := run([]string{"--dir", t.TempDir(), "install", "--no-build", "htop"})
+	if err == nil || !strings.Contains(err.Error(), "remora init") {
+		t.Fatalf("install without manifest error = %v, want remora init hint", err)
+	}
+}
+
+func TestStartBuildErrorNamesPhase(t *testing.T) {
+	putOnPath(t, "systemctl", "#!/bin/sh\nexit 1\n")
+	err := startBuild()
+	if err == nil || !strings.Contains(err.Error(), "starting build service") {
+		t.Fatalf("startBuild error = %v, want failing phase name", err)
+	}
+}
+
+func TestCmdApplySwitchErrorNamesPhase(t *testing.T) {
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
+	putOnPath(t, "bootc", `#!/bin/sh
+if [ "$1" = "status" ]; then
+  echo '{"status":{"booted":{"image":{"imageDigest":"sha256:old"}}}}'
+  exit 0
+fi
+exit 1
+`)
+	dir := t.TempDir()
+	m := &manifest.Manifest{}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	err := cmdApply(dir, false, "")
+	if err == nil || !strings.Contains(err.Error(), "bootc switch") {
+		t.Fatalf("cmdApply error = %v, want bootc switch phase", err)
 	}
 }

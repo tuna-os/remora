@@ -6,11 +6,13 @@ package manifest
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/tuna-os/remora/internal/pkgmgr"
 	"gopkg.in/yaml.v3"
@@ -76,35 +78,48 @@ func Path(dir string) string { return filepath.Join(dir, "remora.yaml") }
 
 // Load reads and validates the manifest in dir.
 func Load(dir string) (*Manifest, error) {
-	data, err := os.ReadFile(Path(dir))
+	start := time.Now()
+	path := Path(dir)
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("loading manifest %s: %w", path, err)
 	}
 	var m Manifest
 	if err := yaml.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("parsing %s: %w", Path(dir), err)
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	if err := m.Validate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("validating manifest %s: %w", path, err)
 	}
+	slog.Debug("loaded manifest",
+		"phase", "manifest.load",
+		"dir", dir,
+		"packages", len(m.Packages),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return &m, nil
 }
 
 // Save writes the manifest to dir, creating it if needed.
 func (m *Manifest) Save(dir string) error {
 	if err := m.Validate(); err != nil {
-		return err
+		return fmt.Errorf("validating manifest: %w", err)
 	}
+	path := Path(dir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return fmt.Errorf("saving manifest %s: %w", path, err)
 	}
 	data, err := yaml.Marshal(m)
 	if err != nil {
-		return err
+		return fmt.Errorf("encoding manifest: %w", err)
 	}
 	header := "# remora manifest — packages and customizations layered on the booted image.\n" +
 		"# Rebuilds happen locally (podman) and apply via bootc switch; see remora(1).\n"
-	return os.WriteFile(Path(dir), append([]byte(header), data...), 0o644)
+	if err := os.WriteFile(path, append([]byte(header), data...), 0o644); err != nil {
+		return fmt.Errorf("saving manifest %s: %w", path, err)
+	}
+	slog.Debug("saved manifest", "phase", "manifest.save", "dir", dir, "packages", len(m.Packages))
+	return nil
 }
 
 // ImageTag returns the local image tag the factory builds.
@@ -207,14 +222,18 @@ func LoadBase(dir string) string {
 // pin leaves base.previous untouched so it still names the last distinct base.
 func SaveBase(dir, ref string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return fmt.Errorf("saving base pin: %w", err)
 	}
 	if current := LoadBase(dir); current != "" && current != ref {
 		if err := os.WriteFile(BasePreviousPath(dir), []byte(current+"\n"), 0o644); err != nil {
-			return err
+			return fmt.Errorf("saving previous base pin: %w", err)
 		}
 	}
-	return os.WriteFile(BasePath(dir), []byte(ref+"\n"), 0o644)
+	if err := os.WriteFile(BasePath(dir), []byte(ref+"\n"), 0o644); err != nil {
+		return fmt.Errorf("saving base pin: %w", err)
+	}
+	slog.Debug("saved base pin", "phase", "base.pin", "dir", dir, "ref", ref)
+	return nil
 }
 
 // BasePreviousPath returns the path of the previous pinned-base file inside dir.

@@ -9,7 +9,9 @@ package buildplan
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
+	"time"
 
 	"github.com/tuna-os/remora/internal/bootc"
 	"github.com/tuna-os/remora/internal/factory"
@@ -21,17 +23,24 @@ import (
 
 // ResolveBase returns the digest-pinned base that remora should build from.
 func ResolveBase(dir string, m *manifest.Manifest) (string, error) {
+	start := time.Now()
 	want := m.Base
 	if pinned := manifest.LoadBase(dir); pinned != "" {
 		name, _, _ := registry.SplitDigest(pinned)
 		if want == "" || name == want || pinned == want {
+			slog.Debug("resolved base image",
+				"phase", "base.resolve",
+				"source", "pin",
+				"base", pinned,
+				"duration_ms", time.Since(start).Milliseconds(),
+			)
 			return pinned, nil
 		}
 	}
 	if want == "" {
 		ref, digest, err := bootc.BootedImageDigest()
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("resolving booted base image: %w", err)
 		}
 		if digest != "" {
 			ref += "@" + digest
@@ -39,16 +48,34 @@ func ResolveBase(dir string, m *manifest.Manifest) (string, error) {
 		if err := manifest.SaveBase(dir, ref); err != nil {
 			return "", err
 		}
+		slog.Debug("resolved base image",
+			"phase", "base.resolve",
+			"source", "booted",
+			"base", ref,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return ref, nil
 	}
 	pinned, err := registry.PinBase(want)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "remora: could not pin %s to a digest (%v); building from the unpinned ref\n", want, err)
+		slog.Debug("base pinning failed; falling back to unpinned ref",
+			"phase", "base.resolve",
+			"base", want,
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
 		return want, nil
 	}
 	if err := manifest.SaveBase(dir, pinned); err != nil {
 		return "", err
 	}
+	slog.Debug("resolved base image",
+		"phase", "base.resolve",
+		"source", "registry",
+		"base", pinned,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return pinned, nil
 }
 
@@ -57,21 +84,29 @@ func ResolveBase(dir string, m *manifest.Manifest) (string, error) {
 // pin file is rewritten only when they differ, so an up-to-date base leaves
 // base.previous naming the last distinct base.
 func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err error) {
+	start := time.Now()
 	old, err = ResolveBase(dir, m)
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("resolving current base: %w", err)
 	}
 	name, _, _ := registry.SplitDigest(old)
 	digest, err := registry.LatestDigest(name)
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("checking latest base digest: %w", err)
 	}
 	updated = name + "@" + digest
 	if updated != old {
 		if err := manifest.SaveBase(dir, updated); err != nil {
-			return "", "", err
+			return "", "", fmt.Errorf("updating base pin: %w", err)
 		}
 	}
+	slog.Debug("checked base upgrade",
+		"phase", "base.upgrade",
+		"changed", updated != old,
+		"old", old,
+		"updated", updated,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return old, updated, nil
 }
 
@@ -80,17 +115,24 @@ func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err err
 // that fails. The manifest records the image name, never the digest, so a
 // later upgrade can move the pin; the pin file records the digest.
 func RebaseBase(dir string, m *manifest.Manifest, imageRef string) (string, error) {
+	start := time.Now()
 	pinned, err := registry.PinBase(imageRef)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("pinning rebase target %s: %w", imageRef, err)
 	}
 	m.Base, _, _ = registry.SplitDigest(pinned)
 	if err := m.Save(dir); err != nil {
-		return "", err
+		return "", fmt.Errorf("saving manifest for rebase: %w", err)
 	}
 	if err := manifest.SaveBase(dir, pinned); err != nil {
-		return "", err
+		return "", fmt.Errorf("saving base pin for rebase: %w", err)
 	}
+	slog.Debug("rebased base image",
+		"phase", "base.rebase",
+		"base", m.Base,
+		"pinned", pinned,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return pinned, nil
 }
 
@@ -101,33 +143,64 @@ func RebaseBase(dir string, m *manifest.Manifest, imageRef string) (string, erro
 // one when nothing is staged, so a rebuild that reproduced the same digest
 // does not mint a fresh deployment.
 func ApplyPlan(m *manifest.Manifest) (ref string, noop bool, err error) {
+	start := time.Now()
 	tag := m.ImageTag()
 	digest, err := registry.LocalDigest(tag)
 	if err != nil {
-		return "", false, err
+		return "", false, fmt.Errorf("checking local image %s: %w", tag, err)
 	}
 	if digest == "" {
 		return "", false, fmt.Errorf("no local image %s — run `remora build` first", tag)
 	}
 	current, err := bootc.StagedOrBootedDigest()
 	if err != nil {
-		return "", false, err
+		return "", false, fmt.Errorf("inspecting bootc deployment: %w", err)
 	}
-	return tag + "@" + digest, current != "" && current == digest, nil
+	noop = current != "" && current == digest
+	slog.Debug("evaluated apply plan",
+		"phase", "apply.plan",
+		"tag", tag,
+		"noop", noop,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return tag + "@" + digest, noop, nil
 }
 
 // ResolvePM selects the package manager belonging to the selected base image.
 func ResolvePM(m *manifest.Manifest, base string) (string, error) {
+	start := time.Now()
 	if m.PackageManager != "" {
+		slog.Debug("resolved package manager",
+			"phase", "pm.resolve",
+			"pm", m.PackageManager,
+			"source", "manifest",
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return m.PackageManager, nil
 	}
 	if m.Base == "" {
-		return host.DetectPM()
+		pm, err := host.DetectPM()
+		if err != nil {
+			return "", fmt.Errorf("detecting host package manager: %w", err)
+		}
+		slog.Debug("resolved package manager",
+			"phase", "pm.resolve",
+			"pm", pm,
+			"source", "host",
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+		return pm, nil
 	}
 	pm, err := host.DetectPMInImage(base)
 	if err != nil {
 		return "", fmt.Errorf("%w; set package_manager in remora.yaml", err)
 	}
+	slog.Debug("resolved package manager",
+		"phase", "pm.resolve",
+		"pm", pm,
+		"source", "image",
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return pm, nil
 }
 
@@ -136,13 +209,14 @@ func ResolvePM(m *manifest.Manifest, base string) (string, error) {
 // during initialization; later reconciliations update installed units. The
 // default state directory always restores missing units on a managed host.
 func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, root, exe string, reload func() error) error {
+	start := time.Now()
 	base, err := ResolveBase(dir, m)
 	if err != nil {
-		return err
+		return fmt.Errorf("resolving base image: %w", err)
 	}
 	pm, err := ResolvePM(m, base)
 	if err != nil {
-		return err
+		return fmt.Errorf("detecting package manager: %w", err)
 	}
 	lock := ""
 	if wantLock {
@@ -151,7 +225,7 @@ func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, ro
 		fmt.Fprintf(os.Stderr, "remora: could not remove a stale %s: %v\n", resolve.LockFile, err)
 	}
 	if err := factory.WriteContext(dir, m, base, pm, lock); err != nil {
-		return err
+		return fmt.Errorf("generating build context: %w", err)
 	}
 	how := "spec list"
 	if lock != "" {
@@ -160,35 +234,60 @@ func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, ro
 	fmt.Printf("generated %s/Containerfile (base=%s, pm=%s, %d packages, %s)\n",
 		dir, base, pm, len(m.Packages), how)
 	if installUnits || dir == manifest.DefaultDir {
-		return factory.InstallUnits(m, dir, root, exe, reload)
+		err = factory.InstallUnits(m, dir, root, exe, reload)
+	} else {
+		err = factory.UpdateUnits(m, dir, root, exe, reload)
 	}
-	return factory.UpdateUnits(m, dir, root, exe, reload)
+	if err != nil {
+		return fmt.Errorf("reconciling systemd units: %w", err)
+	}
+	slog.Debug("reconciled build state",
+		"phase", "reconcile",
+		"dir", dir,
+		"pm", pm,
+		"lockfile", lock != "",
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
 }
 
 // ResolveLock creates a fresh lockfile or clears stale lock state on fallback.
 func ResolveLock(dir string, m *manifest.Manifest, base, pm string) string {
-	fallback := func(format string, args ...any) string {
+	start := time.Now()
+	fallback := func(status, format string, args ...any) string {
 		if format != "" {
 			fmt.Fprintf(os.Stderr, "remora: "+format+"\n", args...)
 		}
 		if err := resolve.Clear(dir); err != nil {
 			fmt.Fprintf(os.Stderr, "remora: could not remove a stale %s: %v\n", resolve.LockFile, err)
 		}
+		slog.Debug("skipped lockfile resolution",
+			"phase", "lock.resolve",
+			"pm", pm,
+			"status", status,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return ""
 	}
 
 	if len(m.Packages) == 0 || (m.Lockfile != nil && !*m.Lockfile) {
-		return fallback("")
+		return fallback("disabled", "")
 	}
 	r, ok := resolve.For(pm)
 	if !ok {
-		return fallback("")
+		return fallback("unsupported", "")
 	}
 	if !r.Available(base) {
-		return fallback("%s is unavailable in %s; installing from the package list instead", r.Name(), base)
+		return fallback("unavailable", "%s is unavailable in %s; installing from the package list instead", r.Name(), base)
 	}
 	if err := r.Resolve(base, dir, m.Packages); err != nil {
-		return fallback("%s failed (%v); installing from the package list instead", r.Name(), err)
+		return fallback("error", "%s failed (%v); installing from the package list instead", r.Name(), err)
 	}
+	slog.Debug("resolved lockfile",
+		"phase", "lock.resolve",
+		"pm", pm,
+		"status", "ok",
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return resolve.LockFile
 }

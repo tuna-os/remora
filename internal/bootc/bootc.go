@@ -4,8 +4,10 @@ package bootc
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
+	"time"
 )
 
 // BootedImage returns the image ref the system is currently booted from,
@@ -90,11 +92,18 @@ func buildBootcSwitchArgs(ref string, apply bool, softReboot string) []string {
 // BootcSwitch rebases the system onto ref. ref should carry a digest so that
 // bootc sees a distinct target even when the tag is unchanged.
 func BootcSwitch(ref string, apply bool, softReboot string) error {
+	start := time.Now()
 	args := buildBootcSwitchArgs(ref, apply, softReboot)
+	slog.Debug("starting bootc switch", "phase", "bootc.switch", "ref", ref, "apply", apply, "soft_reboot", softReboot)
 	cmd := exec.Command("bootc", args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		slog.Debug("bootc switch failed", "phase", "bootc.switch", "ref", ref, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+		return fmt.Errorf("bootc switch to %s: %w", ref, err)
+	}
+	slog.Debug("completed bootc switch", "phase", "bootc.switch", "ref", ref, "duration_ms", time.Since(start).Milliseconds())
+	return nil
 }
 
 // StagedOrBootedDigest returns the digest of the image the system will next

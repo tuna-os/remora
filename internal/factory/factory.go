@@ -8,8 +8,10 @@ package factory
 import (
 	"bytes"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/tuna-os/remora/internal/generate"
 	"github.com/tuna-os/remora/internal/manifest"
@@ -36,20 +38,32 @@ const (
 // the build_files/ and system_files/ skeletons if missing. lock is the name
 // of a lockfile already written into dir, or "" when resolution did not run.
 func WriteContext(dir string, m *manifest.Manifest, base, pmName, lock string) error {
+	start := time.Now()
 	cf, err := generate.Containerfile(m, base, pmName, lock)
 	if err != nil {
-		return err
+		return fmt.Errorf("rendering Containerfile: %w", err)
 	}
 	for _, sub := range []string{"build_files", "system_files"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
-			return err
+			return fmt.Errorf("creating build context directory %s: %w", sub, err)
 		}
 	}
 	keep := filepath.Join(dir, "system_files", ".gitkeep")
 	if _, err := os.Stat(keep); os.IsNotExist(err) {
 		_ = os.WriteFile(keep, nil, 0o644)
 	}
-	return os.WriteFile(filepath.Join(dir, "Containerfile"), []byte(cf), 0o644)
+	if err := os.WriteFile(filepath.Join(dir, "Containerfile"), []byte(cf), 0o644); err != nil {
+		return fmt.Errorf("writing Containerfile: %w", err)
+	}
+	slog.Debug("wrote build context",
+		"phase", "context.generate",
+		"dir", dir,
+		"pm", pmName,
+		"packages", len(m.Packages),
+		"lockfile", lock != "",
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
 }
 
 // Quadlet renders the .build unit for m building from dir. exe is the path
@@ -155,9 +169,13 @@ func RemoveUupdHook(root string) error {
 // picks it up. init and enable share it.
 func ArmUupdHook(root string, systemctl func(...string) error) error {
 	if err := InstallUupdHook(root); err != nil {
-		return err
+		return fmt.Errorf("installing uupd hook: %w", err)
 	}
-	return systemctl("daemon-reload")
+	if err := systemctl("daemon-reload"); err != nil {
+		return fmt.Errorf("reloading systemd: %w", err)
+	}
+	slog.Debug("armed uupd hook", "phase", "uupd.arm", "path", UupdDropinPath)
+	return nil
 }
 
 // EnableTriggers arms every rebuild trigger: the timer always, and the uupd
@@ -165,12 +183,17 @@ func ArmUupdHook(root string, systemctl func(...string) error) error {
 // sequence before the hook is written.
 func EnableTriggers(root string, uupd bool, systemctl func(...string) error) error {
 	if err := systemctl("enable", "--now", TimerName); err != nil {
-		return err
+		return fmt.Errorf("enabling timer %s: %w", TimerName, err)
 	}
 	if !uupd {
+		slog.Debug("enabled rebuild triggers", "phase", "triggers.enable", "uupd", false)
 		return nil
 	}
-	return ArmUupdHook(root, systemctl)
+	if err := ArmUupdHook(root, systemctl); err != nil {
+		return err
+	}
+	slog.Debug("enabled rebuild triggers", "phase", "triggers.enable", "uupd", true)
+	return nil
 }
 
 // DisableTriggers disarms every rebuild trigger. The uupd drop-in drives
@@ -179,12 +202,16 @@ func EnableTriggers(root string, uupd bool, systemctl func(...string) error) err
 // disabled remora.
 func DisableTriggers(root string, systemctl func(...string) error) error {
 	if err := systemctl("disable", "--now", TimerName); err != nil {
-		return err
+		return fmt.Errorf("disabling timer %s: %w", TimerName, err)
 	}
 	if err := RemoveUupdHook(root); err != nil {
 		return fmt.Errorf("removing uupd hook: %w", err)
 	}
-	return systemctl("daemon-reload")
+	if err := systemctl("daemon-reload"); err != nil {
+		return fmt.Errorf("reloading systemd: %w", err)
+	}
+	slog.Debug("disabled rebuild triggers", "phase", "triggers.disable")
+	return nil
 }
 
 // UpdateUnits reconciles units only when remora runtime units are already
@@ -193,9 +220,10 @@ func DisableTriggers(root string, systemctl func(...string) error) error {
 func UpdateUnits(m *manifest.Manifest, dir, root, exe string, reload func() error) error {
 	installed, err := unitsInstalled(root)
 	if err != nil {
-		return err
+		return fmt.Errorf("checking systemd units: %w", err)
 	}
 	if !installed {
+		slog.Debug("skipped unit reconciliation (not installed)", "phase", "units.reconcile", "root", root)
 		return nil
 	}
 	return InstallUnits(m, dir, root, exe, reload)
@@ -216,20 +244,36 @@ func unitsInstalled(root string) (bool, error) {
 // the real system; tests pass t.TempDir()). It only rewrites changed units and
 // reloads systemd when at least one unit changed.
 func InstallUnits(m *manifest.Manifest, dir, root, exe string, reload func() error) error {
+	start := time.Now()
 	quadletPath := filepath.Join(root, QuadletPath)
 	timerPath := filepath.Join(root, TimerPath)
 	quadletChanged, err := writeIfChanged(quadletPath, []byte(Quadlet(m, dir, exe)))
 	if err != nil {
-		return err
+		return fmt.Errorf("writing quadlet unit %s: %w", quadletPath, err)
 	}
 	timerChanged, err := writeIfChanged(timerPath, []byte(Timer(m)))
 	if err != nil {
-		return err
+		return fmt.Errorf("writing timer unit %s: %w", timerPath, err)
 	}
 	if !quadletChanged && !timerChanged {
+		slog.Debug("reconciled systemd units",
+			"phase", "units.reconcile",
+			"quadlet_changed", false,
+			"timer_changed", false,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return nil
 	}
-	return reload()
+	if err := reload(); err != nil {
+		return fmt.Errorf("reloading systemd: %w", err)
+	}
+	slog.Debug("reconciled systemd units",
+		"phase", "units.reconcile",
+		"quadlet_changed", quadletChanged,
+		"timer_changed", timerChanged,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
 }
 
 func writeIfChanged(path string, content []byte) (bool, error) {
