@@ -1,6 +1,6 @@
 # remora Roadmap
 
-**Last updated**: 2026-12-03 | **Maintainer**: tuna-os (hanthor)
+**Last updated**: 2026-12-13 | **Maintainer**: tuna-os (hanthor)
 
 ---
 
@@ -36,12 +36,11 @@ for how far that goal has actually been carried today.
   `database disk image is malformed`, because the base image's rpmdb sits in a
   lower overlayfs layer where SQLite cannot write atomically (#44, reproduced
   on `ghcr.io/tuna-os/bonito:cosmic`). The generator now copies the rpmdb up
-  before the install (#98). No CI job builds an image, so CI does not prove
-  this fix (#55).
-- **No build ever runs in CI.** Every check is text-level: `generate` writes a
-  Containerfile and the workflow greps it (`install --no-build`). Nothing
-  executes `podman build`, so #44's whole defect class is invisible to the
-  pipeline (#55).
+  before the install (#98).
+- **CI build tier.** Alongside the text-level smoke tests in `ci.yml`
+  (`install --no-build`), the `build` job runs a real `podman build --timestamp 0`
+  against `quay.io/fedora/fedora-bootc:latest`, installs a package, and rebuilds
+  to verify the local image digest is unchanged (#55).
 
 ### Package-manager support tiers
 
@@ -50,7 +49,7 @@ the manifest accepts all six. The guarantees behind them are not equal (#56):
 
 | Package manager | Command + cache mount | Lockfile resolver | Build-verified |
 |-----------------|----------------------|-------------------|----------------|
-| dnf | ✅ | ✅ `dnf5 manifest` (#34) | ❌ — no CI build (#55); the #44 rpmdb defect was fixed in #98 |
+| dnf | ✅ | ✅ `dnf5 manifest` (#34) | ✅ — CI `podman build` on `fedora-bootc` (#55) |
 | zypper | ✅ | ❌ | ❌ |
 | pacman | ✅ | ❌ | ❌ |
 | apt | ✅ | ❌ | ❌ |
@@ -67,9 +66,10 @@ currently has the instrument that resolves the tension.
 
 | Priority | Item | Tracking | Status |
 |----------|------|----------|--------|
-| P0 | A build tier in CI: one real `podman build` against a bootc base, plus a rebuild asserting the digest is stable | #55, #53 | 🔴 Open — no build runs today |
 | P1 | Provider architecture decoupling & package-less base support (sysext/confext backends for Dakota/Tromsø) | #82, #111 | 🟡 Design merged in #82; scope lock open in #111; no backend code yet |
 | P1 | Second package-manager family carried to full support (resolver + build-verified). apt is the strategic pick — it is the other family the org ships infrastructure for (tuna-os/debian-copr) | *needs a tracker* — #56 closed as a duplicate on 2026-11-10 without naming a successor | ⬜ Not started — needs maintainer sequencing |
+| P2 | Full VM boot E2E test exercising `bootc switch` end to end | #53 | 🔴 Open — container build tier is live (#55); VM boot E2E still open |
+| ~~P0~~ | ~~A build tier in CI: one real `podman build` against a bootc base, plus a rebuild asserting the digest is stable~~ — `build` job in `.github/workflows/ci.yml` builds on `fedora-bootc` and asserts digest stability | #55 | ✅ Done |
 | ~~P0~~ | ~~`remora build` fails on dnf bases — rpmdb on overlayfs~~ — the generator copies the rpmdb up before install | #44, #98 | ✅ Done — v0.4.4 |
 | ~~P1~~ | ~~Runtime units drift from the manifest after initialization~~ — reconciled with the manifest | #17, #172 | ✅ Done — v0.4.6 |
 | ~~P0~~ | ~~Update `REMORA_VERSION` in tunaOS so images receive the digest-pinned rebase fix~~ — TunaOS now pins v0.4.0 | tunaOS#2083 | ✅ Done |
@@ -86,13 +86,13 @@ currently has the instrument that resolves the tension.
 
 **Theme**: ship, stabilize, and expand customization backends
 
-The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. The dnf overlayfs fix (#44, #98) shipped in v0.4.4. A CI build tier (#55) and provider decoupling (#82, #111) remain the bridge into Q4.
+The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. The dnf overlayfs fix (#44, #98) shipped in v0.4.4, and the CI build tier (#55) is now live. Provider decoupling (#82, #111) remains the bridge into Q4.
 
 | Goal | Owner | Tracking | Status |
 |------|-------|----------|--------|
 | `remora build` works on a shipped TunaOS dnf image | hanthor | #44 | ✅ Done — fixed in #98 (v0.4.4) |
 | Decouple providers & implement sysext/confext backend for package-less bases | hanthor | #82, #111 | 🟡 Design merged (#82); scope lock open (#111) |
-| Add CI `podman build` matrix check | tuna-os | #55 | 🔴 Open |
+| Add CI `podman build` matrix check | tuna-os | #55 | ✅ Done — `build` job on `fedora-bootc` |
 | Cut v0.4.0 / v0.4.2 releases with accumulated fixes | hanthor | #21 | ✅ Done |
 | Refresh the TunaOS image pin | hanthor | tunaOS#2083 | ✅ Done — v0.4.0 |
 | Resolve runtime-units drift (#17) | hanthor | #17 | ✅ Done — #172 (v0.4.6) |
