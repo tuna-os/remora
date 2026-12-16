@@ -40,6 +40,22 @@ func TestRunHelpVariantsSucceed(t *testing.T) {
 	}
 }
 
+func TestUsageScopesRebootFlagsToApply(t *testing.T) {
+	// `remora build` never receives --apply/--soft-reboot; the help text must
+	// not claim it does (see issue #194).
+	if strings.Contains(usage, "With apply/build:") {
+		t.Fatal("usage claims reboot flags work with build; they are apply-only")
+	}
+	for _, want := range []string{
+		"--apply              With apply: reboot immediately after switching",
+		"--soft-reboot MODE   With apply: soft reboot, MODE is auto or required",
+	} {
+		if !strings.Contains(usage, want) {
+			t.Errorf("usage missing %q", want)
+		}
+	}
+}
+
 func TestRunDirFlagRequiresValue(t *testing.T) {
 	err := run([]string{"--dir"})
 	if err == nil {
