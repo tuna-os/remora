@@ -1,6 +1,6 @@
 # remora Roadmap
 
-**Last updated**: 2026-12-03 | **Maintainer**: tuna-os (hanthor)
+**Last updated**: 2026-12-14 | **Maintainer**: tuna-os (hanthor)
 
 ---
 
@@ -68,7 +68,7 @@ currently has the instrument that resolves the tension.
 | Priority | Item | Tracking | Status |
 |----------|------|----------|--------|
 | P0 | A build tier in CI: one real `podman build` against a bootc base, plus a rebuild asserting the digest is stable | #55, #53 | 🔴 Open — no build runs today |
-| P1 | Provider architecture decoupling & package-less base support (sysext/confext backends for Dakota/Tromsø) | #82, #111 | 🟡 Design merged in #82; scope lock open in #111; no backend code yet |
+| P1 | Provider architecture decoupling & package-less base support (sysext/confext backends for Dakota/Tromsø) | #82, #111 | 🟡 Phase 1 scope locked in #111: experimental sysext output backend only; confext and full provider decoupling deferred; no backend code yet |
 | P1 | Second package-manager family carried to full support (resolver + build-verified). apt is the strategic pick — it is the other family the org ships infrastructure for (tuna-os/debian-copr) | *needs a tracker* — #56 closed as a duplicate on 2026-11-10 without naming a successor | ⬜ Not started — needs maintainer sequencing |
 | ~~P0~~ | ~~`remora build` fails on dnf bases — rpmdb on overlayfs~~ — the generator copies the rpmdb up before install | #44, #98 | ✅ Done — v0.4.4 |
 | ~~P1~~ | ~~Runtime units drift from the manifest after initialization~~ — reconciled with the manifest | #17, #172 | ✅ Done — v0.4.6 |
@@ -91,7 +91,7 @@ The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. T
 | Goal | Owner | Tracking | Status |
 |------|-------|----------|--------|
 | `remora build` works on a shipped TunaOS dnf image | hanthor | #44 | ✅ Done — fixed in #98 (v0.4.4) |
-| Decouple providers & implement sysext/confext backend for package-less bases | hanthor | #82, #111 | 🟡 Design merged (#82); scope lock open (#111) |
+| Decouple providers & implement sysext/confext backend for package-less bases | hanthor | #82, #111 | 🟡 Design merged (#82); Phase 1 scope locked in #111 (experimental sysext only) |
 | Add CI `podman build` matrix check | tuna-os | #55 | 🔴 Open |
 | Cut v0.4.0 / v0.4.2 releases with accumulated fixes | hanthor | #21 | ✅ Done |
 | Refresh the TunaOS image pin | hanthor | tunaOS#2083 | ✅ Done — v0.4.0 |
@@ -103,11 +103,16 @@ The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. T
 
 | Goal | Owner | Tracking | Status |
 |------|-------|----------|--------|
-| Decoupled provider architecture & package-less base image support (sysext/confext backends) | tuna-os | #111 | ⬜ Scope lock open |
-| Implement Phase 1 provider decoupling & sysext output generation | tuna-os | #82; implementation *needs a tracker* | ⬜ Not started — #91 tracked only the roadmap entry |
+| Decoupled provider architecture & package-less base image support (sysext/confext backends) | tuna-os | #111 | 🟡 Phase 1 scope locked: experimental sysext output backend only |
+| Implement Phase 1 sysext output backend behind an experimental flag | tuna-os | #111; implementation *needs a tracker* | ⬜ Not started — #91 tracked only the roadmap entry |
 | Build-verified support for a second package-manager family (APT focus), resolver included | tuna-os | *needs a tracker* (#56 closed as a duplicate) | ⬜ Not started |
 | Adoption: remora usage surfaces in an org adoption snapshot | tuna-os | *needs a tracker* | ⬜ Blocked on a decision |
 | Release-cadence + versioning policy documented | tuna-os | #21 | ✅ Done — CONTRIBUTING "Releases" |
+
+**Phase 1 scope lock (#111).** Phase 1 ships the sysext output backend only,
+behind an experimental flag. `systemd-confext` output and the full provider
+decoupling are deferred to later phases; this lock does not commit either to a
+quarter.
 
 ### Next Quarter (2027 Q1)
 
