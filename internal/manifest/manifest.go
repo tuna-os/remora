@@ -59,17 +59,33 @@ type Nix struct {
 	// against, e.g. github:NixOS/nixpkgs/<40-hex rev>. It must name a
 	// commit, not a branch: the pin is what makes the layer reproducible.
 	Nixpkgs string `yaml:"nixpkgs"`
+	// Branch is the nixpkgs branch `remora upgrade` re-pins to. Empty means
+	// DefaultNixBranch.
+	Branch string `yaml:"branch,omitempty"`
 	// Packages are attribute paths in Nixpkgs (ripgrep, python3Packages.requests).
 	Packages []string `yaml:"packages"`
 }
 
+// DefaultNixBranch is the nixpkgs branch used when nix.branch is unset.
+const DefaultNixBranch = "nixos-unstable"
+
 var (
+	// nixBranch is a git branch name, never starting with "-".
+	nixBranch = regexp.MustCompile(`^[A-Za-z0-9._/][A-Za-z0-9._/-]*$`)
 	// nixpkgsPin accepts a flake reference locked to a full commit.
 	nixpkgsPin = regexp.MustCompile(`^github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[0-9a-f]{40}$`)
 	// nixAttrPath is a dotted attribute path. The set is narrower than Nix's
 	// own because the value is interpolated into a build script.
 	nixAttrPath = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*$`)
 )
+
+// BranchOrDefault returns the branch to re-pin against.
+func (n *Nix) BranchOrDefault() string {
+	if n.Branch != "" {
+		return n.Branch
+	}
+	return DefaultNixBranch
+}
 
 // Path returns the manifest path inside dir.
 func Path(dir string) string { return filepath.Join(dir, "remora.yaml") }
@@ -165,6 +181,9 @@ func (m *Manifest) Validate() error {
 	if m.Nix != nil {
 		if !nixpkgsPin.MatchString(m.Nix.Nixpkgs) {
 			return fmt.Errorf("nix.nixpkgs must pin a commit, like github:NixOS/nixpkgs/<40-hex rev>, got %q", m.Nix.Nixpkgs)
+		}
+		if m.Nix.Branch != "" && !nixBranch.MatchString(m.Nix.Branch) {
+			return fmt.Errorf("nix.branch %q is not a plain branch name (letters, digits, ., _, /, - only; no leading -)", m.Nix.Branch)
 		}
 		if len(m.Nix.Packages) == 0 {
 			return fmt.Errorf("nix.packages must list at least one attribute path")
