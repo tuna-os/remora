@@ -269,8 +269,8 @@ The `extra_run` commands run before the packages are installed, so the repositor
 ### Lockfiles
 
 Where the base image's package manager can resolve a package list to an exact
-set, remora does that first and writes `remora.lock.yaml` into the build
-context, which the Containerfile `COPY`s and installs from.
+set, remora does that first and writes `/etc/remora/remora.lock.yaml` into the
+build context, which the Containerfile `COPY`s and installs from.
 
 This is what makes an unchanged rebuild free. Without it the build layer's
 cache key is the literal string `dnf -y install htop vim`, which never changes
@@ -279,18 +279,71 @@ yesterday's. With a lockfile the cache key is the *resolved set*: nothing
 changed upstream ⇒ byte-identical lockfile ⇒ the `COPY` hits cache ⇒ identical
 image digest ⇒ `remora apply` skips the rebase entirely.
 
+#### Format and behavior
+
 Today this is implemented for **dnf**, using
 [`dnf5 manifest`](https://github.com/rpm-software-management/dnf5)
-(`dnf5-plugin-manifest`). Resolution runs in a container started from the base
-image, never on the host — the base image's repositories and installed set are
-what the build will actually see.
+(`dnf5-plugin-manifest`). Resolution runs in a container started from the
+pinned base image, never on the host — the base image's repositories and
+installed set are what the build will actually see.
 
-It is entirely best-effort. If podman is missing, the plugin is not installed
-in the base image, or resolution fails, remora falls back to installing from
-the package list exactly as it did before lockfiles existed, and says so on
-stderr. Package managers without a resolver always use that path. Resolution
-only runs when a build follows, so `remora generate` and
-`remora install --no-build` never pull the base image just to probe it.
+Remora delegates the lockfile format directly to the package manager rather
+than maintaining its own schema: `dnf5 manifest new --use-system --refresh`
+resolves `packages:` (plus their missing dependencies) against the packages
+already present in the base image and writes `dnf5`'s native YAML manifest to
+`/etc/remora/remora.lock.yaml`, caching repository metadata on the host under
+`/var/cache/remora/libdnf5`. During the image build, the generated
+Containerfile `COPY`s `remora.lock.yaml` into `/run/remora/remora.lock.yaml`,
+runs `dnf5 manifest install --assumeyes --manifest /run/remora/remora.lock.yaml`,
+and then removes `/run/remora` so the lockfile itself is not left in the final
+image.
+
+#### When it is written and refreshed
+
+When `packages:` is non-empty and `lockfile: false` is not set in `remora.yaml`:
+
+- **Written / refreshed**: `remora build`, `remora install`, and
+  `remora remove` (without `--no-build`), as well as `remora upgrade` and
+  `remora rebase` (both with and without `--no-build`, because the base pin
+  changed — `remora-build.service` runs `remora upgrade --no-build` in
+  `ExecStartPre` right before `podman build`). Each run resolves fresh against
+  the current pinned base with `--refresh` and replaces `remora.lock.yaml`
+  atomically, so you never need to delete the lockfile by hand after a base
+  upgrade or package change.
+- **Not written (and any existing lockfile removed)**: `remora init`,
+  `remora generate`, `remora install --no-build`, and
+  `remora remove --no-build` skip resolution so they do not pull or start the
+  base image just to probe it, and clear any previous `remora.lock.yaml` so an
+  older resolved set cannot survive unverified. Empty `packages:`,
+  `lockfile: false`, and package managers without a resolver also clear any
+  stale lockfile.
+
+#### Fallback and troubleshooting
+
+Resolution is entirely best-effort. When it cannot run or fails, remora deletes
+any stale `remora.lock.yaml`, falls back to installing directly from `packages:`
+(printing `..., spec list)` instead of `..., lockfile)`), and explains why on
+stderr:
+
+- **Unavailable** (`podman` missing on the host, or `dnf5` /
+  `dnf5-plugin-manifest` missing in the base image):
+  `remora: dnf5 manifest is unavailable in <base>; installing from the package list instead`
+- **Resolution error** (for example an unreachable repository or unknown
+  package): `dnf5 manifest new` output is streamed to stderr, followed by
+  `remora: dnf5 manifest failed (<error>); installing from the package list instead`
+
+For scheduled or service builds, inspect `journalctl -u remora-build.service` to
+see the stderr diagnostics. Set `lockfile: false` in `/etc/remora/remora.yaml`
+to opt out of resolution explicitly.
+
+#### Manual edits unsupported
+
+`remora.lock.yaml` is generated build state — **manual edits are
+unsupported**. Any hand-edited changes are overwritten or deleted on the next
+`remora` reconciliation (`build`, `install`, `remove`, `upgrade`, `rebase`,
+`generate`, or scheduled `remora-build.service` run). To change layered
+packages, use `remora install` / `remora remove` or edit `packages:` in
+`/etc/remora/remora.yaml`.
 
 ## Package-manager shims
 
