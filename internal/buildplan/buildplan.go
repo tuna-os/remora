@@ -133,7 +133,8 @@ func ResolvePM(m *manifest.Manifest, base string) (string, error) {
 
 // Reconcile resolves the build inputs and rewrites the complete generated
 // state: build context, quadlet, and timer. installUnits creates runtime units
-// during initialization; later reconciliations update installed units. The
+// during initialization; later reconciliations update installed units that
+// build from dir, and leave the units of another state directory alone. The
 // default state directory always restores missing units on a managed host.
 func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, root, exe string, reload func() error) error {
 	base, err := ResolveBase(dir, m)
