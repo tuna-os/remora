@@ -192,3 +192,24 @@ func ResolveLock(dir string, m *manifest.Manifest, base, pm string) string {
 	}
 	return resolve.LockFile
 }
+
+// ResolveNixpkgs returns the current nixpkgs rev and the head of nix.branch.
+// It writes nothing.
+func ResolveNixpkgs(m *manifest.Manifest) (old, updated string, err error) {
+	_, _, old, err = resolve.ParseNixpkgsPin(m.Nix.Nixpkgs)
+	if err != nil {
+		return "", "", err
+	}
+	updated, err = resolve.LatestNixpkgsRev(m.Nix.Nixpkgs, m.Nix.BranchOrDefault())
+	return old, updated, err
+}
+
+// SaveNixpkgs rewrites nix.nixpkgs to the same repo at rev and saves the manifest.
+func SaveNixpkgs(dir string, m *manifest.Manifest, rev string) error {
+	owner, repo, _, err := resolve.ParseNixpkgsPin(m.Nix.Nixpkgs)
+	if err != nil {
+		return err
+	}
+	m.Nix.Nixpkgs = "github:" + owner + "/" + repo + "/" + rev
+	return m.Save(dir)
+}

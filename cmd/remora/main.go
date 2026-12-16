@@ -350,9 +350,27 @@ func cmdUpgrade(dir string, noBuild bool) error {
 	if err != nil {
 		return err
 	}
+	// Resolve the nixpkgs rev first so a failure leaves the base pin alone.
+	var nixOld, nixNew string
+	if m.Nix != nil {
+		nixOld, nixNew, err = buildplan.ResolveNixpkgs(m)
+		if err != nil {
+			return err
+		}
+	}
 	old, updated, err := buildplan.UpgradeBase(dir, m)
 	if err != nil {
 		return err
+	}
+	if m.Nix != nil {
+		if nixOld == nixNew {
+			fmt.Println("nixpkgs is up to date:", nixNew)
+		} else {
+			if err := buildplan.SaveNixpkgs(dir, m, nixNew); err != nil {
+				return err
+			}
+			fmt.Printf("nixpkgs updated: from %s to %s\n", nixOld, nixNew)
+		}
 	}
 	if updated == old {
 		fmt.Println("base image is up to date:", old)

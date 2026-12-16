@@ -3,6 +3,7 @@ package manifest
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -140,6 +141,22 @@ func TestValidateNix(t *testing.T) {
 		err := (&Manifest{Nix: c.nix}).Validate()
 		if (err == nil) != c.ok {
 			t.Errorf("%s: err=%v, want ok=%v", c.name, err, c.ok)
+		}
+	}
+}
+
+func TestNixBranchValidation(t *testing.T) {
+	base := func(b string) *Manifest {
+		return &Manifest{Nix: &Nix{Nixpkgs: "github:NixOS/nixpkgs/" + strings.Repeat("a", 40), Branch: b, Packages: []string{"ripgrep"}}}
+	}
+	for _, ok := range []string{"", "nixos-unstable", "release-25.05", "feat/x"} {
+		if err := base(ok).Validate(); err != nil {
+			t.Errorf("%q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"-x", "a b", "a;b", "$x"} {
+		if err := base(bad).Validate(); err == nil {
+			t.Errorf("%q accepted", bad)
 		}
 	}
 }
