@@ -160,3 +160,40 @@ func TestNixBranchValidation(t *testing.T) {
 		}
 	}
 }
+
+func FuzzManifestLoad(f *testing.F) {
+	for _, s := range []string{
+		"",
+		"packages: [vim, git]\n",
+		"package_manager: bogus\n",
+		"packages: ['a b']\n",
+		"nix:\n  nixpkgs: github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567\n  packages: [ripgrep]\n",
+		"nix:\n  nixpkgs: master\n",
+		"image: \"a b\"\n",
+		"{{{",
+	} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		dir := t.TempDir()
+		if err := os.WriteFile(Path(dir), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m, err := Load(dir)
+		if err != nil {
+			return
+		}
+		if m == nil {
+			t.Fatal("nil manifest with nil error")
+		}
+		if err := m.Validate(); err != nil {
+			t.Fatalf("loaded manifest fails Validate: %v", err)
+		}
+		if m.ImageTag() == "" || m.OnCalendar() == "" {
+			t.Fatal("empty defaults")
+		}
+		if m.Nix != nil && m.Nix.BranchOrDefault() == "" {
+			t.Fatal("empty nix branch")
+		}
+	})
+}

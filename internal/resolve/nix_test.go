@@ -43,3 +43,27 @@ func TestLatestNixpkgsRev(t *testing.T) {
 		t.Fatal("want error")
 	}
 }
+
+func FuzzParseNixpkgsPin(f *testing.F) {
+	for _, s := range []string{
+		"github:NixOS/nixpkgs/" + rev1,
+		"github:NixOS/nixpkgs/master",
+		"github:NixOS/nixpkgs/" + rev1 + "\n",
+		"github:a/b/" + strings.Repeat("A", 40),
+		"",
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, pin string) {
+		o, r, v, err := ParseNixpkgsPin(pin)
+		if err != nil {
+			return
+		}
+		if o == "" || r == "" || v == "" {
+			t.Fatalf("empty part from %q: %q %q %q", pin, o, r, v)
+		}
+		if strings.ContainsAny(v, " \t\r\n/") {
+			t.Fatalf("rev %q has whitespace or slash", v)
+		}
+	})
+}
