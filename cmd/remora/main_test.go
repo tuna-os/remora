@@ -191,3 +191,10 @@ func TestCmdRebasePreviousWithoutHistory(t *testing.T) {
 		t.Fatalf("cmdRebase(--previous) error = %v, want missing-history error", err)
 	}
 }
+
+func TestRunNixFlagOnlyWithInstallRemove(t *testing.T) {
+	err := run([]string{"--dir", t.TempDir(), "--nix", "list"})
+	if err == nil || !strings.Contains(err.Error(), "--nix") {
+		t.Fatalf("err = %v", err)
+	}
+}

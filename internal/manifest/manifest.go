@@ -165,6 +165,49 @@ func (m *Manifest) RemovePackages(pkgs []string) []string {
 	return removed
 }
 
+// AddNixPackages appends Nix attribute paths to the nix section, skipping
+// duplicates, and returns the ones added. Every path is validated before
+// anything changes. It never creates the section: that needs a pinned nixpkgs.
+func (m *Manifest) AddNixPackages(pkgs []string) ([]string, error) {
+	if m.Nix == nil {
+		return nil, fmt.Errorf("no nix: section in the manifest — add one with a pinned nixpkgs (nix.nixpkgs: github:NixOS/nixpkgs/<40-hex rev>) first")
+	}
+	for _, p := range pkgs {
+		if !nixAttrPath.MatchString(p) {
+			return nil, fmt.Errorf("nix package %q is not a plain attribute path (letters, digits, _, -, and . only)", p)
+		}
+	}
+	var added []string
+	for _, p := range pkgs {
+		if slices.Contains(m.Nix.Packages, p) {
+			continue
+		}
+		m.Nix.Packages = append(m.Nix.Packages, p)
+		added = append(added, p)
+	}
+	return added, nil
+}
+
+// RemoveNixPackages removes attribute paths and returns the ones actually
+// removed. When none are left the nix section is dropped (m.Nix = nil), since
+// an empty one does not validate.
+func (m *Manifest) RemoveNixPackages(pkgs []string) []string {
+	if m.Nix == nil {
+		return nil
+	}
+	var removed []string
+	for _, p := range pkgs {
+		if i := slices.Index(m.Nix.Packages, p); i >= 0 {
+			m.Nix.Packages = slices.Delete(m.Nix.Packages, i, i+1)
+			removed = append(removed, p)
+		}
+	}
+	if len(m.Nix.Packages) == 0 {
+		m.Nix = nil
+	}
+	return removed
+}
+
 // Validate rejects manifests the generator can't act on. Package names are
 // checked against shell metacharacters because they are interpolated into
 // the generated Containerfile RUN line.
