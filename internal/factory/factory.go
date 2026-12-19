@@ -8,8 +8,12 @@ package factory
 import (
 	"bytes"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/tuna-os/remora/internal/generate"
 	"github.com/tuna-os/remora/internal/manifest"
@@ -32,24 +36,52 @@ const (
 	UupdDropinPath = "/etc/systemd/system/uupd.service.d/10-remora.conf"
 )
 
+func logFailure(phase, category string, err error, attrs ...any) {
+	args := []any{
+		"phase", phase,
+		"error_category", category,
+		"err", err,
+	}
+	args = append(args, attrs...)
+	slog.Debug("factory operation failed", args...)
+}
+
 // WriteContext (re)generates the build context in dir: Containerfile plus
 // the build_files/ and system_files/ skeletons if missing. lock is the name
 // of a lockfile already written into dir, or "" when resolution did not run.
 func WriteContext(dir string, m *manifest.Manifest, base, pmName, lock string) error {
+	start := time.Now()
 	cf, err := generate.Containerfile(m, base, pmName, lock)
 	if err != nil {
-		return err
+		logFailure("context.generate", "context_generate_error", err,
+			"dir", dir, "pm", pmName, "duration_ms", time.Since(start).Milliseconds())
+		return fmt.Errorf("rendering Containerfile: %w", err)
 	}
 	for _, sub := range []string{"build_files", "system_files"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
-			return err
+			logFailure("context.generate", "context_generate_error", err,
+				"dir", dir, "pm", pmName, "duration_ms", time.Since(start).Milliseconds())
+			return fmt.Errorf("creating build context directory %s: %w", sub, err)
 		}
 	}
 	keep := filepath.Join(dir, "system_files", ".gitkeep")
 	if _, err := os.Stat(keep); os.IsNotExist(err) {
 		_ = os.WriteFile(keep, nil, 0o644)
 	}
-	return os.WriteFile(filepath.Join(dir, "Containerfile"), []byte(cf), 0o644)
+	if err := os.WriteFile(filepath.Join(dir, "Containerfile"), []byte(cf), 0o644); err != nil {
+		logFailure("context.generate", "context_generate_error", err,
+			"dir", dir, "pm", pmName, "duration_ms", time.Since(start).Milliseconds())
+		return fmt.Errorf("writing Containerfile: %w", err)
+	}
+	slog.Debug("wrote build context",
+		"phase", "context.generate",
+		"dir", dir,
+		"pm", pmName,
+		"packages", len(m.Packages),
+		"lockfile", lock != "",
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
 }
 
 // Quadlet renders the .build unit for m building from dir. exe is the path
@@ -155,9 +187,15 @@ func RemoveUupdHook(root string) error {
 // picks it up. init and enable share it.
 func ArmUupdHook(root string, systemctl func(...string) error) error {
 	if err := InstallUupdHook(root); err != nil {
-		return err
+		logFailure("uupd.arm", "systemd_error", err, "path", UupdDropinPath)
+		return fmt.Errorf("installing uupd hook: %w", err)
 	}
-	return systemctl("daemon-reload")
+	if err := systemctl("daemon-reload"); err != nil {
+		logFailure("uupd.arm", "systemd_error", err, "path", UupdDropinPath)
+		return fmt.Errorf("reloading systemd: %w", err)
+	}
+	slog.Debug("armed uupd hook", "phase", "uupd.arm", "path", UupdDropinPath)
+	return nil
 }
 
 // EnableTriggers arms every rebuild trigger: the timer always, and the uupd
@@ -165,12 +203,19 @@ func ArmUupdHook(root string, systemctl func(...string) error) error {
 // sequence before the hook is written.
 func EnableTriggers(root string, uupd bool, systemctl func(...string) error) error {
 	if err := systemctl("enable", "--now", TimerName); err != nil {
-		return err
+		logFailure("triggers.enable", "systemd_error", err, "uupd", uupd)
+		return fmt.Errorf("enabling timer %s: %w", TimerName, err)
 	}
 	if !uupd {
+		slog.Debug("enabled rebuild triggers", "phase", "triggers.enable", "uupd", false)
 		return nil
 	}
-	return ArmUupdHook(root, systemctl)
+	if err := ArmUupdHook(root, systemctl); err != nil {
+		logFailure("triggers.enable", "systemd_error", err, "uupd", true)
+		return err
+	}
+	slog.Debug("enabled rebuild triggers", "phase", "triggers.enable", "uupd", true)
+	return nil
 }
 
 // DisableTriggers disarms every rebuild trigger. The uupd drop-in drives
@@ -179,57 +224,242 @@ func EnableTriggers(root string, uupd bool, systemctl func(...string) error) err
 // disabled remora.
 func DisableTriggers(root string, systemctl func(...string) error) error {
 	if err := systemctl("disable", "--now", TimerName); err != nil {
-		return err
+		logFailure("triggers.disable", "systemd_error", err)
+		return fmt.Errorf("disabling timer %s: %w", TimerName, err)
 	}
 	if err := RemoveUupdHook(root); err != nil {
+		logFailure("triggers.disable", "systemd_error", err)
 		return fmt.Errorf("removing uupd hook: %w", err)
 	}
-	return systemctl("daemon-reload")
+	if err := systemctl("daemon-reload"); err != nil {
+		logFailure("triggers.disable", "systemd_error", err)
+		return fmt.Errorf("reloading systemd: %w", err)
+	}
+	slog.Debug("disabled rebuild triggers", "phase", "triggers.disable")
+	return nil
 }
 
-// UpdateUnits reconciles units only when remora runtime units are already
-// installed. This keeps generate usable with an isolated --dir while ensuring
-// an initialized host's units continue to follow its manifest.
-func UpdateUnits(m *manifest.Manifest, dir, root, exe string, reload func() error) error {
-	installed, err := unitsInstalled(root)
-	if err != nil {
+// supportedInstallCmd is shown when refusing an untrusted executable path.
+const supportedInstallCmd = "sudo install -m 0755 remora /usr/local/bin/remora"
+
+// PathStat reports the owning UID and mode of a filesystem path.
+type PathStat func(path string) (uid uint32, mode os.FileMode, err error)
+
+// CheckExecutable verifies that exe and every directory on the path from it up
+// to "/" are owned by root and not writable by others. Symlinks on the path and
+// the resolved target path are both checked so a root-owned link cannot hide an
+// untrusted ancestor.
+func CheckExecutable(exe string) error {
+	return checkExecutable(exe, osLstatInfo, osStatInfo, filepath.EvalSymlinks)
+}
+
+// CheckExecutableWith runs the executable ownership and permission check using
+// an injectable stat function so unit tests can exercise acceptance and refusal
+// without root privileges.
+func CheckExecutableWith(exe string, stat PathStat) error {
+	return checkExecutable(exe, nil, stat, nil)
+}
+
+func checkExecutable(exe string, lstat, stat PathStat, evalSymlinks func(string) (string, error)) error {
+	if exe == "" {
+		return untrustedExeError("(empty)", "", "executable path is empty")
+	}
+	if !filepath.IsAbs(exe) {
+		return untrustedExeError(exe, "", "must be an absolute path")
+	}
+	clean := filepath.Clean(exe)
+	if clean == "/" {
+		return untrustedExeError(exe, "", "must not be the root directory")
+	}
+	if err := checkPathChain(exe, clean, lstat, stat); err != nil {
 		return err
 	}
-	if !installed {
+	if evalSymlinks == nil {
 		return nil
 	}
-	return InstallUnits(m, dir, root, exe, reload)
+	resolved, err := evalSymlinks(clean)
+	if err != nil {
+		return untrustedExeError(exe, "", err.Error())
+	}
+	if resolved != clean {
+		return checkPathChain(exe, resolved, lstat, stat)
+	}
+	return nil
 }
 
-func unitsInstalled(root string) (bool, error) {
-	for _, path := range []string{QuadletPath, TimerPath} {
-		if _, err := os.Stat(filepath.Join(root, path)); err == nil {
-			return true, nil
-		} else if !os.IsNotExist(err) {
-			return false, err
+func checkPathChain(exe, chainPath string, lstat, stat PathStat) error {
+	for p := chainPath; ; p = filepath.Dir(p) {
+		if err := checkComponent(exe, p, p == chainPath, lstat, stat); err != nil {
+			return err
+		}
+		if p == "/" {
+			return nil
 		}
 	}
-	return false, nil
+}
+
+func checkComponent(exe, path string, isExe bool, lstat, stat PathStat) error {
+	checks := []struct {
+		fn      PathStat
+		isLstat bool
+	}{
+		{lstat, true},
+		{stat, false},
+	}
+	for _, c := range checks {
+		if c.fn == nil {
+			continue
+		}
+		uid, mode, err := c.fn(path)
+		if err != nil {
+			return untrustedExeError(exe, path, err.Error())
+		}
+		if uid != 0 {
+			return untrustedExeError(exe, path, fmt.Sprintf("not owned by root (uid %d)", uid))
+		}
+		// On Linux, symlinks carry mode 0777; check the link's ownership above
+		// and check the target's permissions via stat on the next iteration.
+		if c.isLstat && mode&os.ModeSymlink != 0 {
+			continue
+		}
+		if isExe && mode.IsDir() {
+			return untrustedExeError(exe, path, "is a directory")
+		}
+		if mode&0o002 != 0 {
+			return untrustedExeError(exe, path, fmt.Sprintf("writable by others (mode %04o)", mode.Perm()))
+		}
+		// The binary itself must never be group-writable. Directories may be:
+		// Debian creates /usr/local/bin as root:staff 2775, and the documented
+		// install target must stay accepted. This replaces the issue body's
+		// "not writable by group" for directories; it is recorded in the hive
+		// comment on issue #185 (issuecomment-7530441767), whose "Done when"
+		// requires a root:staff 2775 directory to be accepted.
+		if isExe && mode&0o020 != 0 {
+			return untrustedExeError(exe, path, fmt.Sprintf("writable by its group (mode %04o)", mode.Perm()))
+		}
+	}
+	return nil
+}
+
+func untrustedExeError(exe, component, reason string) error {
+	if component != "" && component != exe {
+		return fmt.Errorf("refusing to write unit for executable %s: %s is %s; install remora with: %s",
+			exe, component, reason, supportedInstallCmd)
+	}
+	return fmt.Errorf("refusing to write unit for executable %s: %s; install remora with: %s",
+		exe, reason, supportedInstallCmd)
+}
+
+func osLstatInfo(path string) (uint32, os.FileMode, error) {
+	return fileInfoOwnerAndMode(path, os.Lstat)
+}
+
+func osStatInfo(path string) (uint32, os.FileMode, error) {
+	return fileInfoOwnerAndMode(path, os.Stat)
+}
+
+func fileInfoOwnerAndMode(path string, statFn func(string) (os.FileInfo, error)) (uint32, os.FileMode, error) {
+	info, err := statFn(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, fmt.Errorf("cannot determine owner of %s", path)
+	}
+	return st.Uid, info.Mode(), nil
+}
+
+// UpdateUnits reconciles the installed runtime units only when they already
+// build from dir. A command given another --dir works on a different build
+// context: rewriting the units for it would point the host's scheduled root
+// build at that directory, which nobody asked for and which need not be
+// root-owned or outlive the command. Such a command gets a warning and the
+// units stay as they are. `remora init` is what adopts a state directory;
+// after that, the units keep following that directory's manifest.
+func UpdateUnits(m *manifest.Manifest, dir, root, exe string, checkExe func(string) error, reload func() error) error {
+	owner, err := unitsStateDir(root)
+	if err != nil {
+		logFailure("units.reconcile", "systemd_error", err, "root", root)
+		return fmt.Errorf("checking systemd units: %w", err)
+	}
+	if owner == "" {
+		slog.Debug("skipped unit reconciliation (not installed)", "phase", "units.reconcile", "root", root)
+		return nil
+	}
+	if owner != filepath.Clean(dir) {
+		fmt.Fprintf(os.Stderr, "remora: the installed build units belong to %s and were left unchanged; "+
+			"`remora --dir %s init` moves them to %s\n", owner, dir, dir)
+		return nil
+	}
+	return InstallUnits(m, dir, root, exe, checkExe, reload)
+}
+
+// unitsStateDir returns the state directory the installed quadlet builds
+// from, or "" when no quadlet is installed or it names none. The quadlet is
+// the only record of which directory the units were installed for.
+func unitsStateDir(root string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(root, QuadletPath))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if wd, ok := strings.CutPrefix(line, "SetWorkingDirectory="); ok {
+			if wd = strings.TrimSpace(wd); wd != "" {
+				return filepath.Clean(wd), nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // InstallUnits reconciles the quadlet and timer under root (root == "/" for
-// the real system; tests pass t.TempDir()). It only rewrites changed units and
-// reloads systemd when at least one unit changed.
-func InstallUnits(m *manifest.Manifest, dir, root, exe string, reload func() error) error {
+// the real system; tests pass t.TempDir()). It validates exe with checkExe
+// (defaulting to CheckExecutable when nil) before writing any unit, only
+// rewrites changed units, and reloads systemd when at least one unit changed.
+func InstallUnits(m *manifest.Manifest, dir, root, exe string, checkExe func(string) error, reload func() error) error {
+	if checkExe == nil {
+		checkExe = CheckExecutable
+	}
+	if err := checkExe(exe); err != nil {
+		return err
+	}
+	start := time.Now()
 	quadletPath := filepath.Join(root, QuadletPath)
 	timerPath := filepath.Join(root, TimerPath)
 	quadletChanged, err := writeIfChanged(quadletPath, []byte(Quadlet(m, dir, exe)))
 	if err != nil {
-		return err
+		logFailure("units.reconcile", "systemd_error", err, "duration_ms", time.Since(start).Milliseconds())
+		return fmt.Errorf("writing quadlet unit %s: %w", quadletPath, err)
 	}
 	timerChanged, err := writeIfChanged(timerPath, []byte(Timer(m)))
 	if err != nil {
-		return err
+		logFailure("units.reconcile", "systemd_error", err, "duration_ms", time.Since(start).Milliseconds())
+		return fmt.Errorf("writing timer unit %s: %w", timerPath, err)
 	}
 	if !quadletChanged && !timerChanged {
+		slog.Debug("reconciled systemd units",
+			"phase", "units.reconcile",
+			"quadlet_changed", false,
+			"timer_changed", false,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return nil
 	}
-	return reload()
+	if err := reload(); err != nil {
+		logFailure("units.reconcile", "systemd_error", err, "duration_ms", time.Since(start).Milliseconds())
+		return fmt.Errorf("reloading systemd: %w", err)
+	}
+	slog.Debug("reconciled systemd units",
+		"phase", "units.reconcile",
+		"quadlet_changed", quadletChanged,
+		"timer_changed", timerChanged,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
 }
 
 func writeIfChanged(path string, content []byte) (bool, error) {

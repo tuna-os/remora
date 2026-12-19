@@ -1,0 +1,73 @@
+name: E2E
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "go.mod"
+      - "go.sum"
+      - "tests/e2e/**"
+      - ".github/workflows/e2e.yml"
+  push:
+    branches: [main]
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "go.mod"
+      - "go.sum"
+      - "tests/e2e/**"
+      - ".github/workflows/e2e.yml"
+  schedule:
+    # Weekly on Sunday 05:00 UTC to catch upstream fedora-bootc or mirror drift.
+    - cron: "0 5 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e:
+    # Skip fork pull requests: this job runs privileged podman and QEMU/KVM.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Free disk space and install VM dependencies
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          pkgs=(qemu-system-x86 qemu-utils ovmf xfsprogs)
+          if ! command -v podman >/dev/null 2>&1; then
+            pkgs+=(podman)
+          fi
+          if ! command -v skopeo >/dev/null 2>&1; then
+            pkgs+=(skopeo)
+          fi
+          if ! command -v jq >/dev/null 2>&1; then
+            pkgs+=(jq)
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          sudo rm -f /dev/shm/libpod_lock /dev/shm/libpod_rootless_lock_* || true
+          podman --version
+          qemu-system-x86_64 --version
+          ls -l /dev/kvm || true
+
+      - name: Run VM boot E2E test
+        run: bash tests/e2e/run.sh

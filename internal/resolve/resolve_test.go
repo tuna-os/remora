@@ -1,18 +1,23 @@
 package resolve
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 func TestForKnownPackageManagers(t *testing.T) {
-	if _, ok := For("dnf"); !ok {
-		t.Error("dnf should have a resolver")
+	for _, pm := range []string{"dnf", "apt"} {
+		if _, ok := For(pm); !ok {
+			t.Errorf("%s should have a resolver", pm)
+		}
 	}
 	// The rest install from the spec list until they grow a resolver;
 	// claiming one that does not exist would emit a COPY for a missing file.
-	for _, pm := range []string{"apt", "zypper", "pacman", "portage", "apk", "nonsense"} {
+	for _, pm := range []string{"zypper", "pacman", "portage", "apk", "nonsense"} {
 		if _, ok := For(pm); ok {
 			t.Errorf("%s unexpectedly reports a resolver", pm)
 		}
@@ -127,4 +132,44 @@ func TestDnfResolverAvailable_PodmanProbeFails(t *testing.T) {
 	if (dnfResolver{}).Available("base@sha256:abc") {
 		t.Error("Available with a failing probe: want false")
 	}
+}
+
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	return &buf
+}
+
+func TestDnfResolverErrorsEmitSlogCategory(t *testing.T) {
+	t.Run("empty packages", func(t *testing.T) {
+		buf := captureSlog(t)
+		r, _ := For("dnf")
+		if err := r.Resolve("base@sha256:abc", t.TempDir(), nil); err == nil {
+			t.Fatal("Resolve(nil) = nil, want error")
+		}
+		out := buf.String()
+		if !strings.Contains(out, "phase=lock.resolve") || !strings.Contains(out, "error_category=lock_resolve_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("podman or cache setup failure", func(t *testing.T) {
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(binDir, "podman"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		buf := captureSlog(t)
+		r, _ := For("dnf")
+		if err := r.Resolve("base@sha256:abc", t.TempDir(), []string{"htop"}); err == nil {
+			t.Fatal("Resolve with failing podman = nil, want error")
+		}
+		out := buf.String()
+		if !strings.Contains(out, "phase=lock.resolve") || !strings.Contains(out, "error_category=lock_resolve_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
 }
