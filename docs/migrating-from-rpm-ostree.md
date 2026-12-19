@@ -140,19 +140,19 @@ the README's Lockfiles section.
 ## Rollback
 
 rpm-ostree keeps deployments and `rpm-ostree rollback` swaps back to the
-previous one. On a remora system, `bootc rollback` does the same swap, but it
-**does not stick** by itself: it does not change `/etc/remora`, so the next
-scheduled rebuild builds the same manifest from the same base and stages the
-broken image again.
+previous one. On a remora system, `sudo remora rollback` queues
+`bootc rollback` and records a persistent hold in `/var/lib/remora/rollback.json`
+so scheduled timer/uupd rebuilds do not immediately re-apply the rejected build
+after a restart.
 
 The short version:
 
-1. `sudo remora disable` to stop the timer (and the uupd hook, if present).
-2. `sudo bootc rollback`, then reboot.
+1. `sudo remora rollback`, then reboot (or `sudo remora disable` to pause automation).
+2. Inspect the hold with `remora status` or `remora rollback --status`.
 3. Undo the bad input. For a base that moved, `sudo remora rebase --previous
    --no-build` restores `/etc/remora/base.previous`. For a package, use
    `sudo remora remove PKG --no-build`.
-4. `sudo remora build`, verify, then `sudo remora enable`.
+4. `sudo remora build`, verify, then `sudo remora enable` (or `sudo remora rollback --clear` if lifting the hold manually).
 
 The full procedure, including recovery when the system will not boot, is in
 [runbooks/rollback-a-bad-remora-build.md](../runbooks/rollback-a-bad-remora-build.md).

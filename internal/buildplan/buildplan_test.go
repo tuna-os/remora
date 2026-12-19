@@ -1,6 +1,10 @@
 package buildplan
 
 import (
+	"bytes"
+	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -215,10 +219,11 @@ func TestResolveLockClearsStaleLockfileOnEveryFallback(t *testing.T) {
 	}{
 		{"no packages", &manifest.Manifest{}, "dnf"},
 		{"explicitly disabled", &manifest.Manifest{Packages: []string{"htop"}, Lockfile: boolPtr(false)}, "dnf"},
-		{"package manager has no resolver", &manifest.Manifest{Packages: []string{"htop"}}, "apt"},
-		// dnf with no reachable podman/base: Available() fails, so this
+		{"package manager has no resolver", &manifest.Manifest{Packages: []string{"htop"}}, "zypper"},
+		// dnf/apt with no reachable podman/base: Available() fails, so this
 		// falls back too rather than failing the build.
-		{"resolver unavailable", &manifest.Manifest{Packages: []string{"htop"}}, "dnf"},
+		{"dnf resolver unavailable", &manifest.Manifest{Packages: []string{"htop"}}, "dnf"},
+		{"apt resolver unavailable", &manifest.Manifest{Packages: []string{"htop"}}, "apt"},
 	}
 	for _, c := range cases {
 		dir := t.TempDir()
@@ -259,11 +264,16 @@ func TestReconcileUpdatesRuntimeUnitsFromManifest(t *testing.T) {
 		Image:          "localhost/remora:first",
 		Schedule:       "daily",
 	}
+	checkRootExe := func(exe string) error {
+		return factory.CheckExecutableWith(exe, func(string) (uint32, os.FileMode, error) {
+			return 0, 0o755, nil
+		})
+	}
 	reloads := 0
 	installUnits := true
 	reconcile := func() {
 		t.Helper()
-		if err := Reconcile(dir, m, false, installUnits, root, "/usr/bin/remora", func() error {
+		if err := Reconcile(dir, m, false, installUnits, root, "/usr/bin/remora", checkRootExe, func() error {
 			reloads++
 			return nil
 		}); err != nil {
@@ -300,6 +310,71 @@ func TestReconcileUpdatesRuntimeUnitsFromManifest(t *testing.T) {
 	}
 	if got, want := readUnit(factory.TimerPath), factory.Timer(m); got != want {
 		t.Errorf("timer not reconciled from changed schedule:\n got %q\nwant %q", got, want)
+	}
+}
+
+// A command run with another --dir (a test, a CI smoke step, a trial build
+// context) must not take over the units of the state directory the host was
+// initialized with: the scheduled root build would follow it from then on.
+// It gets its build context and a warning that names the directory the units
+// belong to.
+func TestReconcileLeavesUnitsOfAnotherStateDirAlone(t *testing.T) {
+	root := t.TempDir()
+	hostDir := t.TempDir()
+	otherDir := t.TempDir()
+	for _, dir := range []string{hostDir, otherDir} {
+		if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:abc"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reloads := 0
+	reload := func() error {
+		reloads++
+		return nil
+	}
+	host := &manifest.Manifest{PackageManager: "dnf", Schedule: "daily"}
+	if err := Reconcile(hostDir, host, false, true, root, "/usr/bin/remora", func(string) error { return nil }, reload); err != nil {
+		t.Fatal(err)
+	}
+	wantQuadlet := factory.Quadlet(host, hostDir, "/usr/bin/remora")
+	wantTimer := factory.Timer(host)
+
+	stderr := os.Stderr
+	t.Cleanup(func() { os.Stderr = stderr })
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	other := &manifest.Manifest{PackageManager: "dnf", Image: "localhost/remora:other", Schedule: "weekly"}
+	err = Reconcile(otherDir, other, false, false, root, "/usr/bin/remora", func(string) error { return nil }, reload)
+	os.Stderr = stderr
+	_ = w.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	warning, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for path, want := range map[string]string{factory.QuadletPath: wantQuadlet, factory.TimerPath: wantTimer} {
+		got, err := os.ReadFile(filepath.Join(root, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("%s was rewritten for another state directory:\n got %q\nwant %q", path, got, want)
+		}
+	}
+	if reloads != 1 {
+		t.Errorf("systemd reloaded %d times, want 1 (the initial install only)", reloads)
+	}
+	if !strings.Contains(string(warning), hostDir) {
+		t.Errorf("no warning names the directory the units belong to (%s): %q", hostDir, warning)
+	}
+	if _, err := os.Stat(filepath.Join(otherDir, "Containerfile")); err != nil {
+		t.Errorf("the other state directory must still get its build context: %v", err)
 	}
 }
 
@@ -340,15 +415,15 @@ func TestApplyPlanSkipsSwitchWhenDigestUnchanged(t *testing.T) {
 	for _, c := range cases {
 		putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
 		bootcStatus(t, c.staged, c.booted)
-		ref, noop, err := ApplyPlan(&manifest.Manifest{})
+		plan, err := ApplyPlan(t.TempDir(), &manifest.Manifest{})
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		if noop != c.noop {
-			t.Errorf("%s: noop = %v, want %v", c.name, noop, c.noop)
+		if plan.Noop != c.noop {
+			t.Errorf("%s: noop = %v, want %v", c.name, plan.Noop, c.noop)
 		}
-		if want := "localhost/remora:latest@sha256:built"; ref != want {
-			t.Errorf("%s: ref = %q, want the digest-pinned %q", c.name, ref, want)
+		if want := "localhost/remora:latest@sha256:built"; plan.Ref != want {
+			t.Errorf("%s: ref = %q, want the digest-pinned %q", c.name, plan.Ref, want)
 		}
 	}
 }
@@ -358,7 +433,7 @@ func TestApplyPlanSkipsSwitchWhenDigestUnchanged(t *testing.T) {
 func TestApplyPlanRequiresBuiltImage(t *testing.T) {
 	putOnPath(t, "podman", "#!/bin/sh\nexit 125\n")
 	putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
-	_, _, err := ApplyPlan(&manifest.Manifest{Image: "localhost/remora:test"})
+	_, err := ApplyPlan(t.TempDir(), &manifest.Manifest{Image: "localhost/remora:test"})
 	if err == nil || !strings.Contains(err.Error(), "run `remora build` first") {
 		t.Fatalf("err = %v, want the build-first error", err)
 	}
@@ -369,7 +444,7 @@ func TestApplyPlanRequiresBuiltImage(t *testing.T) {
 func TestApplyPlanBootcFailureIsAnError(t *testing.T) {
 	putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
 	putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
-	if _, _, err := ApplyPlan(&manifest.Manifest{}); err == nil {
+	if _, err := ApplyPlan(t.TempDir(), &manifest.Manifest{}); err == nil {
 		t.Fatal("expected an error when bootc status fails")
 	}
 }
@@ -483,4 +558,724 @@ func TestRebaseBaseRegistryFailureWritesNothing(t *testing.T) {
 	if got := manifest.LoadBase(dir); got != old {
 		t.Errorf("pin = %q, want it unchanged %q", got, old)
 	}
+}
+
+func bootcStatusFull(t *testing.T, staged, booted, rollback string, queued bool, argsLog string) {
+	t.Helper()
+	deployment := func(digest string) string {
+		return `{"image":{"image":{"image":"localhost/remora:latest","transport":"containers-storage"},"imageDigest":"` + digest + `"}}`
+	}
+	var parts []string
+	if staged != "" {
+		parts = append(parts, `"staged":`+deployment(staged))
+	}
+	if booted != "" {
+		parts = append(parts, `"booted":`+deployment(booted))
+	}
+	if rollback != "" {
+		parts = append(parts, `"rollback":`+deployment(rollback))
+	}
+	if queued {
+		parts = append(parts, `"rollbackQueued":true`)
+	}
+	logCmd := ""
+	if argsLog != "" {
+		logCmd = "echo \"$*\" >> " + argsLog + "\n"
+	}
+	script := "#!/bin/sh\n" + logCmd +
+		"if [ \"$1\" = \"status\" ]; then\n" +
+		"  cat <<'EOF'\n{\"status\":{" + strings.Join(parts, ",") + "}}\nEOF\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 0\n"
+	putOnPath(t, "bootc", script)
+}
+
+func TestApplyPlanHoldsRejectedDerivedAndBaseIdentity(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: "quay.io/fedora/fedora-bootc", Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	const badBase = "quay.io/fedora/fedora-bootc@sha256:badbase"
+	if err := manifest.SaveBase(dir, badBase); err != nil {
+		t.Fatal(err)
+	}
+	inputs, err := manifest.InputsDigest(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveHold(dir, manifest.HoldRecord{
+		DerivedDigest:  "sha256:badderived",
+		Base:           badBase,
+		ManifestDigest: inputs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	bootcStatus(t, "", "sha256:good")
+
+	// Exact rejected derived digest is held.
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	plan, err := ApplyPlan(dir, m)
+	if err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+	if !plan.Held {
+		t.Errorf("expected Held=true for rejected derived digest, got %+v", plan)
+	}
+
+	// Same base + unchanged manifest inputs are held even if derived digest differs.
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:rebuiltdifferent\n")
+	plan, err = ApplyPlan(dir, m)
+	if err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+	if !plan.Held {
+		t.Errorf("expected Held=true for unchanged base+manifest, got %+v", plan)
+	}
+
+	// Moving base to a new digest and building a new derived image lifts the hold on apply.
+	if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:newbase"); err != nil {
+		t.Fatal(err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:newderived\n")
+	plan, err = ApplyPlan(dir, m)
+	if err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+	if plan.Held || plan.Noop || plan.ClearHold {
+		t.Errorf("expected switch that keeps the base-protecting hold, got %+v", plan)
+	}
+}
+
+func TestApplyPlanSwitchKeepsBaseHold(t *testing.T) {
+	dir := t.TempDir()
+	const baseName = "quay.io/fedora/fedora-bootc"
+	const goodBase = baseName + "@sha256:goodbase"
+	const badBase = baseName + "@sha256:badbase"
+	m := &manifest.Manifest{Base: baseName, Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, goodBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, badBase); err != nil {
+		t.Fatal(err)
+	}
+	bootcStatusFull(t, "", "sha256:baddrived", "sha256:goodderived", false, "")
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:baddrived\n")
+	if _, err := Rollback(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RebaseBase(dir, m, goodBase); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rebuild on the good base is not byte-identical to the booted digest.
+	bootcStatusFull(t, "", "sha256:goodderived", "sha256:baddrived", false, "")
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:rebuiltgood\n")
+	plan, err := ApplyPlan(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Held || plan.Noop || plan.ClearHold {
+		t.Fatalf("expected switch without ClearHold, got %+v", plan)
+	}
+
+	// The registry still serves the bad base: upgrade must refuse it.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:badbase\n")
+	if _, _, err := UpgradeBase(dir, m); err == nil {
+		t.Fatal("UpgradeBase re-pinned the rejected base after a switch")
+	}
+	if h, _ := manifest.LoadHold(dir); h == nil {
+		t.Fatal("hold was dropped while the registry still serves the rejected base")
+	}
+}
+
+func TestRollbackRefusesWhenHoldExistsAndNoneQueued(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: "quay.io/fedora/fedora-bootc", Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:badbase"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveHold(dir, manifest.HoldRecord{DerivedDigest: "sha256:baddrived"}); err != nil {
+		t.Fatal(err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:otherbuild\n")
+	bootcStatusFull(t, "", "sha256:goodderived", "sha256:baddrived", false, "")
+	if _, err := Rollback(dir, m); err == nil {
+		t.Fatal("Rollback ran bootc rollback despite an existing hold")
+	}
+}
+
+func TestApplyPlanHoldsWhenBootcRollbackQueued(t *testing.T) {
+	dir := t.TempDir()
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	bootcStatusFull(t, "sha256:good", "sha256:badderived", "", true, "")
+	plan, err := ApplyPlan(dir, &manifest.Manifest{})
+	if err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+	if !plan.Held {
+		t.Errorf("expected Held=true when rollbackQueued=true, got %+v", plan)
+	}
+}
+
+func TestApplyPlanFailsClosedOnMalformedHold(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(manifest.HoldPath(dir), []byte("{bad-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	bootcStatus(t, "", "sha256:good")
+
+	plan, err := ApplyPlan(dir, &manifest.Manifest{})
+	if err == nil {
+		t.Fatalf("ApplyPlan succeeded on malformed hold (%+v), want fail-closed error", plan)
+	}
+}
+
+func TestUpgradeBaseRespectsHoldAndFailsClosed(t *testing.T) {
+	const name = "quay.io/fedora/fedora-bootc"
+	const goodBase = name + "@sha256:good"
+	const badBase = name + "@sha256:bad"
+	const newerBase = name + "@sha256:newer"
+
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: name}
+	if err := manifest.SaveBase(dir, goodBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveHold(dir, manifest.HoldRecord{
+		DerivedDigest: "sha256:badderived",
+		Base:          badBase,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Registry still serves the held bad base: UpgradeBase must refuse to move onto it.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:bad\n")
+	if _, _, err := UpgradeBase(dir, m); err == nil {
+		t.Fatal("UpgradeBase moved onto held base, want error")
+	}
+	if got := manifest.LoadBase(dir); got != goodBase {
+		t.Errorf("base pin changed to %q, want %q", got, goodBase)
+	}
+
+	// Upstream publishes a newer base: UpgradeBase moves to it.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:newer\n")
+	old, updated, err := UpgradeBase(dir, m)
+	if err != nil {
+		t.Fatalf("UpgradeBase to newer base: %v", err)
+	}
+	if old != goodBase || updated != newerBase || manifest.LoadBase(dir) != newerBase {
+		t.Errorf("got (%q, %q), pin=%q, want (%q, %q)", old, updated, manifest.LoadBase(dir), goodBase, newerBase)
+	}
+
+	// Malformed hold fails closed without touching base.
+	if err := os.WriteFile(manifest.HoldPath(dir), []byte("corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := UpgradeBase(dir, m); err == nil {
+		t.Fatal("UpgradeBase succeeded on malformed hold, want error")
+	}
+}
+
+func TestRollbackRecordsHoldAndRestoresOnBootcFailure(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: "quay.io/fedora/fedora-bootc", Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:badbase"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bootc rollback failing must not leave a dangling hold record.
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	putOnPath(t, "bootc", "#!/bin/sh\nif [ \"$1\" = \"status\" ]; then\n  echo '{\"status\":{\"booted\":{\"image\":{\"image\":{\"image\":\"localhost/remora:latest\"},\"imageDigest\":\"sha256:badderived\"}},\"rollback\":{\"image\":{\"image\":{\"image\":\"localhost/remora:latest\"},\"imageDigest\":\"sha256:good\"}}}}'\n  exit 0\nfi\nexit 1\n")
+	if _, err := Rollback(dir, m); err == nil {
+		t.Fatal("Rollback succeeded when bootc rollback failed")
+	}
+	if hold, err := manifest.LoadHold(dir); err != nil || hold != nil {
+		t.Fatalf("hold after failed bootc rollback = (%+v, %v), want (nil, nil)", hold, err)
+	}
+
+	// Successful rollback writes hold and runs `bootc rollback`.
+	argsLog := filepath.Join(t.TempDir(), "bootc.log")
+	bootcStatusFull(t, "", "sha256:badderived", "sha256:good", false, argsLog)
+	res, err := Rollback(dir, m)
+	if err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if !res.ExecutedBootcRollback || res.Record.DerivedDigest != "sha256:badderived" {
+		t.Errorf("unexpected RollbackResult: %+v", res)
+	}
+	logBytes, err := os.ReadFile(argsLog)
+	if err != nil || !strings.Contains(string(logBytes), "\nrollback\n") {
+		t.Errorf("bootc rollback not invoked; log = %q, err = %v", string(logBytes), err)
+	}
+
+	// Repeating rollback when rollbackQueued=true does not toggle `bootc rollback` again.
+	argsLog2 := filepath.Join(t.TempDir(), "bootc2.log")
+	bootcStatusFull(t, "sha256:good", "sha256:badderived", "", true, argsLog2)
+	res2, err := Rollback(dir, m)
+	if err != nil {
+		t.Fatalf("Rollback with queued rollback: %v", err)
+	}
+	if res2.ExecutedBootcRollback {
+		t.Error("ExecutedBootcRollback = true when rollbackQueued was already true")
+	}
+	if logBytes2, _ := os.ReadFile(argsLog2); strings.Contains(string(logBytes2), "\nrollback\n") {
+		t.Errorf("bootc rollback called redundantly: %q", string(logBytes2))
+	}
+
+	// Already rebooted into good deployment with rejected local image in rollback slot:
+	// records hold without toggling bootc rollback back onto the bad image.
+	if _, err := manifest.ClearHold(dir); err != nil {
+		t.Fatal(err)
+	}
+	argsLog3 := filepath.Join(t.TempDir(), "bootc3.log")
+	bootcStatusFull(t, "", "sha256:good", "sha256:badderived", false, argsLog3)
+	res3, err := Rollback(dir, m)
+	if err != nil {
+		t.Fatalf("Rollback after reboot: %v", err)
+	}
+	if res3.ExecutedBootcRollback || res3.Record.DerivedDigest != "sha256:badderived" {
+		t.Errorf("unexpected post-reboot RollbackResult: %+v", res3)
+	}
+	if logBytes3, _ := os.ReadFile(argsLog3); strings.Contains(string(logBytes3), "\nrollback\n") {
+		t.Errorf("bootc rollback called after reboot (would revert to bad image): %q", string(logBytes3))
+	}
+}
+
+// Exercises the end-to-end state-machine lifecycle:
+// rollback -> scheduled rebuild -> restart (fresh manifest/hold reload) ->
+// rebase --previous -> scheduled upgrade blocked on bad base -> new upstream base clears hold.
+func TestRollbackSurvivesScheduledRebuildAndRestart(t *testing.T) {
+	dir := t.TempDir()
+	const baseName = "quay.io/fedora/fedora-bootc"
+	const goodBase = baseName + "@sha256:goodbase"
+	const badBase = baseName + "@sha256:badbase"
+	const fixedBase = baseName + "@sha256:fixedbase"
+
+	m := &manifest.Manifest{Base: baseName, Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, goodBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, badBase); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Booted into bad build; user rolls back.
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	bootcStatusFull(t, "", "sha256:badderived", "sha256:goodderived", false, "")
+	if _, err := Rollback(dir, m); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	// 2. Restart into good deployment; reload manifest from disk.
+	reloaded, err := manifest.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootcStatusFull(t, "", "sha256:goodderived", "sha256:badderived", false, "")
+
+	// 3. Scheduled rebuild runs (timer/uupd): upgrade sees badBase, apply must hold.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:badbase\n")
+	if _, _, err := UpgradeBase(dir, reloaded); err != nil {
+		t.Fatalf("UpgradeBase on unchanged badBase: %v", err)
+	}
+	plan, err := ApplyPlan(dir, reloaded)
+	if err != nil {
+		t.Fatalf("ApplyPlan after scheduled rebuild: %v", err)
+	}
+	if !plan.Held {
+		t.Fatalf("scheduled rebuild was not held: %+v", plan)
+	}
+
+	// 4. Operator pins back via `rebase --previous`; rebuild produces goodderived (noop),
+	// and hold stays so next timer `upgrade` cannot walk back onto badBase.
+	prev := manifest.LoadBasePrevious(dir)
+	if prev != goodBase {
+		t.Fatalf("base.previous = %q, want %q", prev, goodBase)
+	}
+	if _, err := RebaseBase(dir, reloaded, prev); err != nil {
+		t.Fatalf("RebaseBase(--previous): %v", err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:goodderived\n")
+	plan, err = ApplyPlan(dir, reloaded)
+	if err != nil {
+		t.Fatalf("ApplyPlan after rebase --previous: %v", err)
+	}
+	if !plan.Noop || plan.ClearHold {
+		t.Fatalf("expected Noop=true and ClearHold=false while protecting against badBase, got %+v", plan)
+	}
+	if _, _, err := UpgradeBase(dir, reloaded); err == nil {
+		t.Fatal("UpgradeBase walked back onto held badBase")
+	}
+
+	// 5. Upstream publishes fixedBase: upgrade moves pin, apply switches and clears hold.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:fixedbase\n")
+	if _, updated, err := UpgradeBase(dir, reloaded); err != nil || updated != fixedBase {
+		t.Fatalf("UpgradeBase to fixedBase: updated=%q, err=%v", updated, err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:fixedderived\n")
+	plan, err = ApplyPlan(dir, reloaded)
+	if err != nil {
+		t.Fatalf("ApplyPlan on fixed build: %v", err)
+	}
+	if plan.Held || plan.Noop || plan.ClearHold {
+		t.Fatalf("expected plain switch, got %+v", plan)
+	}
+	if h, _ := manifest.LoadHold(dir); h != nil {
+		t.Fatalf("UpgradeBase to a different base should lift the hold, still have %+v", h)
+	}
+}
+
+func TestReconcileExecutableOwnership(t *testing.T) {
+	setupDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:abc"); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	type meta struct {
+		uid  uint32
+		mode os.FileMode
+	}
+	makeCheck := func(entries map[string]meta) func(string) error {
+		return func(exe string) error {
+			return factory.CheckExecutableWith(exe, func(path string) (uint32, os.FileMode, error) {
+				e, ok := entries[path]
+				if !ok {
+					return 0, 0, os.ErrNotExist
+				}
+				return e.uid, e.mode, nil
+			})
+		}
+	}
+
+	t.Run("refuses untrusted executable and leaves existing units unchanged", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			exe     string
+			entries map[string]meta
+		}{
+			{
+				name: "executable not owned by root",
+				exe:  "/home/alice/Downloads/remora",
+				entries: map[string]meta{
+					"/":                            {0, os.ModeDir | 0o755},
+					"/home":                        {0, os.ModeDir | 0o755},
+					"/home/alice":                  {1000, os.ModeDir | 0o755},
+					"/home/alice/Downloads":        {1000, os.ModeDir | 0o755},
+					"/home/alice/Downloads/remora": {1000, 0o755},
+				},
+			},
+			{
+				name: "executable writable by others",
+				exe:  "/usr/local/bin/remora",
+				entries: map[string]meta{
+					"/":                     {0, os.ModeDir | 0o755},
+					"/usr":                  {0, os.ModeDir | 0o755},
+					"/usr/local":            {0, os.ModeDir | 0o755},
+					"/usr/local/bin":        {0, os.ModeDir | 0o755},
+					"/usr/local/bin/remora": {0, 0o757},
+				},
+			},
+			{
+				name: "root-owned directory inside non-root home",
+				exe:  "/home/alice/rootdir/remora",
+				entries: map[string]meta{
+					"/":                          {0, os.ModeDir | 0o755},
+					"/home":                      {0, os.ModeDir | 0o755},
+					"/home/alice":                {1000, os.ModeDir | 0o755},
+					"/home/alice/rootdir":        {0, os.ModeDir | 0o755},
+					"/home/alice/rootdir/remora": {0, 0o755},
+				},
+			},
+			{
+				name: "ancestor directory writable by others",
+				exe:  "/tmp/remora-bin/remora",
+				entries: map[string]meta{
+					"/":                      {0, os.ModeDir | 0o755},
+					"/tmp":                   {0, os.ModeDir | os.ModeSticky | 0o777},
+					"/tmp/remora-bin":        {0, os.ModeDir | 0o755},
+					"/tmp/remora-bin/remora": {0, 0o755},
+				},
+			},
+		}
+
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				dir := setupDir(t)
+				root := t.TempDir()
+				quadletPath := filepath.Join(root, factory.QuadletPath)
+				timerPath := filepath.Join(root, factory.TimerPath)
+				for p, content := range map[string]string{
+					quadletPath: "original-quadlet\n",
+					timerPath:   "original-timer\n",
+				} {
+					if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				reloaded := false
+				m := &manifest.Manifest{PackageManager: "dnf", Image: "localhost/remora:updated"}
+				err := Reconcile(dir, m, false, true, root, c.exe, makeCheck(c.entries), func() error {
+					reloaded = true
+					return nil
+				})
+				if err == nil {
+					t.Fatalf("Reconcile(%q) = nil, want error", c.exe)
+				}
+				if !strings.Contains(err.Error(), c.exe) || !strings.Contains(err.Error(), "sudo install -m 0755 remora /usr/local/bin/remora") {
+					t.Errorf("error %q missing executable path or install command", err.Error())
+				}
+				if reloaded {
+					t.Error("reload must not run on refusal")
+				}
+				if got, err := os.ReadFile(quadletPath); err != nil || string(got) != "original-quadlet\n" {
+					t.Errorf("quadlet changed on refusal: %q, err=%v", got, err)
+				}
+				if got, err := os.ReadFile(timerPath); err != nil || string(got) != "original-timer\n" {
+					t.Errorf("timer changed on refusal: %q, err=%v", got, err)
+				}
+			})
+		}
+	})
+
+	t.Run("accepts root:staff 2775 directory on path", func(t *testing.T) {
+		dir := setupDir(t)
+		root := t.TempDir()
+		m := &manifest.Manifest{PackageManager: "dnf", Image: "localhost/remora:latest"}
+		check := makeCheck(map[string]meta{
+			"/":                     {0, os.ModeDir | 0o755},
+			"/usr":                  {0, os.ModeDir | 0o755},
+			"/usr/local":            {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin":        {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin/remora": {0, 0o755},
+		})
+		reloaded := false
+		if err := Reconcile(dir, m, false, true, root, "/usr/local/bin/remora", check, func() error {
+			reloaded = true
+			return nil
+		}); err != nil {
+			t.Fatalf("Reconcile with root:staff 2775 dir failed: %v", err)
+		}
+		if !reloaded {
+			t.Error("expected reload after writing units")
+		}
+		got, err := os.ReadFile(filepath.Join(root, factory.QuadletPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := factory.Quadlet(m, dir, "/usr/local/bin/remora"); string(got) != want {
+			t.Errorf("quadlet mismatch:\n got %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("isolated dir without installed units leaves unprivileged generate working", func(t *testing.T) {
+		dir := setupDir(t)
+		root := t.TempDir()
+		m := &manifest.Manifest{PackageManager: "dnf"}
+		check := makeCheck(map[string]meta{
+			"/":                  {0, os.ModeDir | 0o755},
+			"/home":              {0, os.ModeDir | 0o755},
+			"/home/alice":        {1000, os.ModeDir | 0o755},
+			"/home/alice/remora": {1000, 0o755},
+		})
+		if err := Reconcile(dir, m, false, false, root, "/home/alice/remora", check, func() error {
+			t.Fatal("reload must not run when no units are installed")
+			return nil
+		}); err != nil {
+			t.Fatalf("Reconcile with isolated dir and no units = %v, want nil", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, factory.QuadletPath)); !os.IsNotExist(err) {
+			t.Errorf("quadlet should not be created: %v", err)
+		}
+	})
+}
+
+func TestReconcileErrorsNameFailingPhase(t *testing.T) {
+	t.Run("resolving base image", func(t *testing.T) {
+		t.Setenv("PATH", "/nonexistent-dir")
+		err := Reconcile(t.TempDir(), &manifest.Manifest{}, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "resolving base image") {
+			t.Fatalf("err = %v, want resolving base image phase", err)
+		}
+	})
+
+	t.Run("detecting package manager", func(t *testing.T) {
+		putOnPath(t, "podman", "#!/bin/sh\nexit 1\n")
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc"}
+		err := Reconcile(t.TempDir(), m, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "detecting package manager") {
+			t.Fatalf("err = %v, want detecting package manager phase", err)
+		}
+	})
+
+	t.Run("generating build context", func(t *testing.T) {
+		dir := t.TempDir()
+		// A pre-existing file at build_files prevents MkdirAll from creating the context dir.
+		if err := os.WriteFile(filepath.Join(dir, "build_files"), []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m := &manifest.Manifest{
+			Base:           "docker.io/library/debian@sha256:abc",
+			PackageManager: "apt",
+		}
+		err := Reconcile(dir, m, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "generating build context") {
+			t.Fatalf("err = %v, want generating build context phase", err)
+		}
+	})
+
+	t.Run("reconciling systemd units", func(t *testing.T) {
+		dir := t.TempDir()
+		root := t.TempDir()
+		m := &manifest.Manifest{
+			Base:           "docker.io/library/debian@sha256:abc",
+			PackageManager: "apt",
+		}
+		err := Reconcile(dir, m, false, true, root, "/usr/bin/remora", func(string) error { return nil }, func() error {
+			return errors.New("boom")
+		})
+		if err == nil || !strings.Contains(err.Error(), "reconciling systemd units") {
+			t.Fatalf("err = %v, want reconciling systemd units phase", err)
+		}
+	})
+}
+
+func TestUpgradeAndRebaseErrorsNameFailingPhase(t *testing.T) {
+	putOnPath(t, "skopeo", "#!/bin/sh\nexit 1\n")
+	dir := t.TempDir()
+	const pin = "quay.io/fedora/fedora-bootc@sha256:old"
+	if err := manifest.SaveBase(dir, pin); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := UpgradeBase(dir, &manifest.Manifest{}); err == nil || !strings.Contains(err.Error(), "checking latest base digest") {
+		t.Fatalf("UpgradeBase err = %v, want checking latest base digest phase", err)
+	}
+	if _, err := RebaseBase(dir, &manifest.Manifest{}, "docker.io/library/debian:13"); err == nil || !strings.Contains(err.Error(), "pinning rebase target") {
+		t.Fatalf("RebaseBase err = %v, want pinning rebase target phase", err)
+	}
+}
+
+func TestApplyPlanErrorNamesFailingPhase(t *testing.T) {
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
+	putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
+	if _, err := ApplyPlan(t.TempDir(), &manifest.Manifest{}); err == nil || !strings.Contains(err.Error(), "inspecting bootc deployment") {
+		t.Fatalf("ApplyPlan err = %v, want inspecting bootc deployment phase", err)
+	}
+}
+
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	return &buf
+}
+
+func TestBuildplanFailuresEmitSlogErrorCategories(t *testing.T) {
+	t.Run("reconcile base resolve failure", func(t *testing.T) {
+		t.Setenv("PATH", "/nonexistent-dir")
+		buf := captureSlog(t)
+		_ = Reconcile(t.TempDir(), &manifest.Manifest{}, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		out := buf.String()
+		if !strings.Contains(out, "phase=reconcile") || !strings.Contains(out, "error_category=base_resolve_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("reconcile pm detect failure", func(t *testing.T) {
+		putOnPath(t, "podman", "#!/bin/sh\nexit 1\n")
+		buf := captureSlog(t)
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc"}
+		_ = Reconcile(t.TempDir(), m, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		out := buf.String()
+		if !strings.Contains(out, "phase=pm.resolve") || !strings.Contains(out, "error_category=pm_detect_error") ||
+			!strings.Contains(out, "phase=reconcile") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("reconcile context generate failure", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "build_files"), []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc", PackageManager: "apt"}
+		_ = Reconcile(dir, m, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		out := buf.String()
+		if !strings.Contains(out, "phase=reconcile") || !strings.Contains(out, "error_category=context_generate_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("reconcile units failure", func(t *testing.T) {
+		buf := captureSlog(t)
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc", PackageManager: "apt"}
+		_ = Reconcile(t.TempDir(), m, false, true, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error {
+			return errors.New("boom")
+		})
+		out := buf.String()
+		if !strings.Contains(out, "phase=reconcile") || !strings.Contains(out, "error_category=systemd_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("upgrade and rebase registry failure", func(t *testing.T) {
+		putOnPath(t, "skopeo", "#!/bin/sh\nexit 1\n")
+		dir := t.TempDir()
+		if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:old"); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		_, _, _ = UpgradeBase(dir, &manifest.Manifest{})
+		if !strings.Contains(buf.String(), "phase=base.upgrade") || !strings.Contains(buf.String(), "error_category=registry_error") {
+			t.Errorf("UpgradeBase slog output = %q", buf.String())
+		}
+		buf.Reset()
+		_, _ = RebaseBase(dir, &manifest.Manifest{}, "docker.io/library/debian:13")
+		if !strings.Contains(buf.String(), "phase=base.rebase") || !strings.Contains(buf.String(), "error_category=registry_error") {
+			t.Errorf("RebaseBase slog output = %q", buf.String())
+		}
+	})
+
+	t.Run("apply plan image missing and bootc error", func(t *testing.T) {
+		putOnPath(t, "podman", "#!/bin/sh\nexit 125\n")
+		buf := captureSlog(t)
+		_, _ = ApplyPlan(t.TempDir(), &manifest.Manifest{})
+		if !strings.Contains(buf.String(), "phase=apply.plan") || !strings.Contains(buf.String(), "error_category=image_missing") {
+			t.Errorf("ApplyPlan missing image slog output = %q", buf.String())
+		}
+
+		putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
+		putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
+		buf.Reset()
+		_, _ = ApplyPlan(t.TempDir(), &manifest.Manifest{})
+		if !strings.Contains(buf.String(), "phase=apply.plan") || !strings.Contains(buf.String(), "error_category=bootc_error") {
+			t.Errorf("ApplyPlan bootc failure slog output = %q", buf.String())
+		}
+	})
 }

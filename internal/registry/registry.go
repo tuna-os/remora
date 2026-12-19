@@ -4,8 +4,10 @@ package registry
 
 import (
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // PinBase returns ref pinned to a digest. A ref that already carries a
@@ -34,24 +36,57 @@ func SplitDigest(ref string) (name, digest string, ok bool) {
 
 // LatestDigest asks the registry for the current digest behind ref.
 func LatestDigest(ref string) (string, error) {
+	start := time.Now()
 	name, _, _ := SplitDigest(ref)
 	out, err := exec.Command("skopeo", "inspect", "--format", "{{.Digest}}", "docker://"+name).Output()
 	if err != nil {
+		slog.Debug("remote digest inspection failed",
+			"phase", "registry.inspect",
+			"image", name,
+			"error_category", "registry_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
 		return "", fmt.Errorf("skopeo inspect %s: %w", name, err)
 	}
 	digest := strings.TrimSpace(string(out))
 	if digest == "" {
+		slog.Debug("remote digest inspection returned empty",
+			"phase", "registry.inspect",
+			"image", name,
+			"error_category", "registry_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return "", fmt.Errorf("skopeo returned an empty digest for %s", name)
 	}
+	slog.Debug("inspected remote digest",
+		"phase", "registry.inspect",
+		"image", name,
+		"digest", digest,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return digest, nil
 }
 
 // LocalDigest returns the digest podman records for a local image ref, or
 // "" if the image is not present locally.
 func LocalDigest(ref string) (string, error) {
+	start := time.Now()
 	out, err := exec.Command("podman", "inspect", "--format", "{{.Digest}}", ref).Output()
 	if err != nil {
+		slog.Debug("local image not found",
+			"phase", "registry.local",
+			"ref", ref,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return "", nil
 	}
-	return strings.TrimSpace(string(out)), nil
+	digest := strings.TrimSpace(string(out))
+	slog.Debug("inspected local digest",
+		"phase", "registry.local",
+		"ref", ref,
+		"digest", digest,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return digest, nil
 }

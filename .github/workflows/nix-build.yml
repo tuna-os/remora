@@ -1,0 +1,67 @@
+name: Nix build
+
+# Not a required check: a real podman build of the Nix layer on a Fedora bootc
+# base. Slow and network-bound, so it runs on relevant paths only.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - internal/generate/**
+      - internal/manifest/**
+      - internal/resolve/**
+      - cmd/remora/**
+      - .github/workflows/nix-build.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nix-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nix-build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Build remora
+        run: go build -o remora ./cmd/remora
+      - name: Generate the Containerfile for a Nix fixture
+        id: fixture
+        run: |
+          D="$RUNNER_TEMP/fixture"
+          mkdir -p "$D"
+          REV=$(git ls-remote https://github.com/NixOS/nixpkgs refs/heads/nixos-unstable | cut -f1)
+          printf '%s' "$REV" | grep -Eq '^[0-9a-f]{40}$'
+          cat > "$D/remora.yaml" <<YAML
+          base: quay.io/fedora/fedora-bootc
+          package_manager: dnf
+          packages: []
+          nix:
+            branch: nixos-unstable
+            nixpkgs: github:NixOS/nixpkgs/$REV
+            packages: [hello]
+          YAML
+          # Pin the base by digest so generate needs no host tooling.
+          DIGEST=$(sudo podman pull -q quay.io/fedora/fedora-bootc:latest >/dev/null && sudo podman image inspect --format '{{.Digest}}' quay.io/fedora/fedora-bootc:latest)
+          echo "quay.io/fedora/fedora-bootc@$DIGEST" > "$D/base"
+          ./remora upgrade --no-build --dir "$D" || echo "upgrade needs a bootc host; keeping the resolved rev"
+          ./remora generate --dir "$D"
+          echo "fixture=$D" >> "$GITHUB_OUTPUT"
+      - name: Build the image
+        env:
+          FIXTURE: ${{ steps.fixture.outputs.fixture }}
+        run: sudo podman build -t remora-nix-test -f "$FIXTURE/Containerfile" "$FIXTURE"
+      - name: Lint with bootc
+        run: sudo podman run --rm remora-nix-test bootc container lint
+      - name: Run the profile binary
+        run: sudo podman run --rm remora-nix-test /nix/var/nix/profiles/remora/bin/hello
+      - name: Check PATH integration in a login shell
+        run: sudo podman run --rm remora-nix-test bash -lc hello

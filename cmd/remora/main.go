@@ -8,10 +8,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/tuna-os/remora/internal/bootc"
 	"github.com/tuna-os/remora/internal/buildplan"
@@ -30,12 +33,16 @@ Commands:
   init                 Set up /etc/remora, the build quadlet, and the timer
   install PKG...       Add packages to the manifest and rebuild
   remove PKG...        Remove packages from the manifest and rebuild
+                       (--nix: Nix attribute paths in the nix: section)
   list                 Show layered packages
   build                Rebuild the image now (and rebase via bootc switch)
   apply                Rebase to the built image if its digest changed
   upgrade              Refresh the pinned base digest, then rebuild
   rebase IMAGE         Point the manifest at a new base image, then rebuild
   rebase --previous    Point the manifest back at the base pinned before the last change
+  rollback             Roll back to the previous deployment and hold the bad build
+  rollback --clear     Clear an active rollback hold without changing deployments
+  rollback --status    Show any active rollback hold
   enable               Enable the automatic rebuild timer (and uupd hook, if uupd is present)
   disable              Disable the automatic rebuild timer and remove the uupd hook
   status               Show booted image, manifest, and timer state
@@ -46,9 +53,13 @@ Commands:
 Flags:
   --dir DIR            State directory (default /etc/remora)
   --no-build           With install/remove/upgrade/rebase: update state only
+  --nix                With install/remove: edit nix.packages instead of packages
   --remove             With shims: uninstall the shims
+  --clear              With rollback: remove an active rollback hold
+  --status             With rollback: show any active rollback hold
   --apply              With apply: reboot immediately after switching
   --soft-reboot MODE   With apply: soft reboot, MODE is auto or required
+  --verbose            Emit structured diagnostic logs to stderr (or REMORA_DIAGNOSTICS=1)
 
 The base image remora builds FROM is pinned to a digest in /etc/remora/base,
 so rebuilds are reproducible; 'remora upgrade' is what moves the pin.
@@ -70,12 +81,33 @@ func main() {
 	}
 }
 
+func diagnosticsEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("REMORA_DIAGNOSTICS"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func configureLogging(verbose bool) {
+	level := slog.LevelWarn
+	if verbose || diagnosticsEnabled() {
+		level = slog.LevelDebug
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
+}
+
 func run(args []string) error {
 	dir := manifest.DefaultDir
 	noBuild := false
 	removeFlag := false
+	clearFlag := false
+	statusFlag := false
+	nixFlag := false
 	applyFlag := false
 	softReboot := ""
+	verbose := false
 	var rest []string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -89,6 +121,12 @@ func run(args []string) error {
 			noBuild = true
 		case "--remove":
 			removeFlag = true
+		case "--clear":
+			clearFlag = true
+		case "--status":
+			statusFlag = true
+		case "--nix":
+			nixFlag = true
 		case "--apply":
 			applyFlag = true
 		case "--soft-reboot":
@@ -100,6 +138,8 @@ func run(args []string) error {
 			if softReboot != "auto" && softReboot != "required" {
 				return fmt.Errorf("--soft-reboot must be auto or required, got %q", softReboot)
 			}
+		case "--verbose":
+			verbose = true
 		case "-h", "--help", "help":
 			fmt.Println(usage)
 			return nil
@@ -107,19 +147,23 @@ func run(args []string) error {
 			rest = append(rest, args[i])
 		}
 	}
+	configureLogging(verbose)
 	if len(rest) == 0 {
 		fmt.Println(usage)
 		return nil
 	}
 	cmd, cmdArgs := rest[0], rest[1:]
+	if nixFlag && cmd != "install" && cmd != "remove" {
+		return fmt.Errorf("--nix only applies to install and remove")
+	}
 
 	switch cmd {
 	case "init":
 		return cmdInit(dir)
 	case "install":
-		return cmdModify(dir, cmdArgs, nil, noBuild)
+		return cmdModify(dir, cmdArgs, nil, noBuild, nixFlag)
 	case "remove":
-		return cmdModify(dir, nil, cmdArgs, noBuild)
+		return cmdModify(dir, nil, cmdArgs, noBuild, nixFlag)
 	case "list":
 		return cmdList(dir)
 	case "build":
@@ -130,6 +174,8 @@ func run(args []string) error {
 		return cmdUpgrade(dir, noBuild)
 	case "rebase":
 		return cmdRebase(dir, cmdArgs, noBuild)
+	case "rollback":
+		return cmdRollback(dir, cmdArgs, clearFlag, statusFlag)
 	case "generate":
 		return cmdBuild(dir, false)
 	case "enable":
@@ -161,14 +207,14 @@ func exePath() string {
 // reconcile materializes every generated artifact from the same loaded
 // manifest before a command starts a build or returns updated state.
 func reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool) error {
-	return buildplan.Reconcile(dir, m, wantLock, installUnits, "/", exePath(), func() error {
+	return buildplan.Reconcile(dir, m, wantLock, installUnits, "/", exePath(), factory.CheckExecutable, func() error {
 		return host.Systemctl("daemon-reload")
 	})
 }
 
 func cmdInit(dir string) error {
 	m, err := manifest.Load(dir)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		m = &manifest.Manifest{Packages: []string{}}
 		if err := m.Save(dir); err != nil {
 			return err
@@ -183,7 +229,7 @@ func cmdInit(dir string) error {
 	fmt.Printf("installed %s and %s\n", factory.QuadletPath, factory.TimerPath)
 	if host.UupdPresent() {
 		if err := factory.ArmUupdHook("/", host.Systemctl); err != nil {
-			return err
+			return fmt.Errorf("arming uupd hook: %w", err)
 		}
 		fmt.Printf("uupd detected — hooked rebuilds into it (%s);\n"+
 			"uupd's schedule and reboot handling now drive updates, no separate timer needed\n",
@@ -197,10 +243,10 @@ Next steps:
 	return nil
 }
 
-func cmdModify(dir string, add, remove []string, noBuild bool) error {
+func cmdModify(dir string, add, remove []string, noBuild, nix bool) error {
 	m, err := manifest.Load(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("no manifest at %s — run `remora init` first", manifest.Path(dir))
 		}
 		return err
@@ -208,11 +254,39 @@ func cmdModify(dir string, add, remove []string, noBuild bool) error {
 	if len(add) == 0 && len(remove) == 0 {
 		return fmt.Errorf("no packages given")
 	}
-	if added := m.AddPackages(add); len(added) > 0 {
-		fmt.Println("added:", strings.Join(added, " "))
+	// The package list is written onto the package manager's command line in
+	// every later build, so an option recorded here would silently apply to
+	// all of them. remove is not checked: it is how an entry that is already
+	// in the manifest gets deleted.
+	for _, p := range add {
+		if strings.HasPrefix(p, "-") {
+			return fmt.Errorf("%q is an option, not a package: remora install takes package names only and passes no options to the package manager", p)
+		}
 	}
-	if removed := m.RemovePackages(remove); len(removed) > 0 {
-		fmt.Println("removed:", strings.Join(removed, " "))
+	if nix {
+		if len(add) > 0 {
+			added, err := m.AddNixPackages(add)
+			if err != nil {
+				return err
+			}
+			if len(added) > 0 {
+				fmt.Println("added (nix):", strings.Join(added, " "))
+			}
+		}
+		hadNix := m.Nix != nil
+		if removed := m.RemoveNixPackages(remove); len(removed) > 0 {
+			fmt.Println("removed (nix):", strings.Join(removed, " "))
+		}
+		if hadNix && m.Nix == nil {
+			fmt.Println("no nix packages left: the nix: section was removed and the Nix layer goes away")
+		}
+	} else {
+		if added := m.AddPackages(add); len(added) > 0 {
+			fmt.Println("added:", strings.Join(added, " "))
+		}
+		if removed := m.RemovePackages(remove); len(removed) > 0 {
+			fmt.Println("removed:", strings.Join(removed, " "))
+		}
 	}
 	if err := m.Save(dir); err != nil {
 		return err
@@ -257,20 +331,56 @@ func cmdBuild(dir string, build bool) error {
 }
 
 func startBuild() error {
+	start := time.Now()
 	fmt.Println("starting", factory.ServiceName, "(follow with: journalctl -fu "+factory.ServiceName+")")
-	return host.Systemctl("start", factory.ServiceName)
+	slog.Debug("starting build service", "phase", "build.start", "service", factory.ServiceName)
+	if err := host.Systemctl("start", factory.ServiceName); err != nil {
+		slog.Debug("failed to start build service",
+			"phase", "build.start",
+			"service", factory.ServiceName,
+			"error_category", "systemd_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
+		return fmt.Errorf("starting build service %s: %w", factory.ServiceName, err)
+	}
+	slog.Debug("started build service",
+		"phase", "build.start",
+		"service", factory.ServiceName,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
 }
 
 func cmdShims(dir string, remove bool) error {
+	return cmdShimsIn(dir, shim.Dir, remove)
+}
+
+func cmdShimsIn(dir, shimDir string, remove bool) error {
+	start := time.Now()
 	if remove {
-		removed, err := shim.Remove(shim.Dir)
+		removed, err := shim.Remove(shimDir)
 		for _, p := range removed {
 			fmt.Println("removed", p)
 		}
-		return err
+		if err != nil {
+			slog.Debug("failed to remove shims",
+				"phase", "shims.remove",
+				"error_category", "shim_error",
+				"duration_ms", time.Since(start).Milliseconds(),
+				"err", err,
+			)
+			return fmt.Errorf("removing shims: %w", err)
+		}
+		slog.Debug("removed shims",
+			"phase", "shims.remove",
+			"count", len(removed),
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+		return nil
 	}
 	m, err := manifest.Load(dir)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	pm := ""
@@ -280,18 +390,38 @@ func cmdShims(dir string, remove bool) error {
 	if pm == "" {
 		p, err := host.DetectPM()
 		if err != nil {
-			return err
+			slog.Debug("failed to detect package manager for shims",
+				"phase", "shims.install",
+				"error_category", "pm_detect_error",
+				"duration_ms", time.Since(start).Milliseconds(),
+				"err", err,
+			)
+			return fmt.Errorf("detecting package manager: %w", err)
 		}
 		pm = p
 	}
-	installed, err := shim.Install(shim.Dir, pm)
+	installed, err := shim.Install(shimDir, pm)
 	for _, p := range installed {
 		fmt.Println("installed", p)
 	}
-	if err == nil {
-		fmt.Println("mutating package commands now redirect to remora; read-only ones pass through")
+	if err != nil {
+		slog.Debug("failed to install shims",
+			"phase", "shims.install",
+			"pm", pm,
+			"error_category", "shim_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
+		return fmt.Errorf("installing shims: %w", err)
 	}
-	return err
+	slog.Debug("installed shims",
+		"phase", "shims.install",
+		"pm", pm,
+		"count", len(installed),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	fmt.Println("mutating package commands now redirect to remora; read-only ones pass through")
+	return nil
 }
 
 func cmdStatus(dir string) error {
@@ -300,20 +430,98 @@ func cmdStatus(dir string) error {
 	} else {
 		fmt.Println("booted image:  (not a bootc system?)")
 	}
+	hold, holdErr := manifest.LoadHold(dir)
 	m, err := manifest.Load(dir)
 	if err != nil {
 		fmt.Printf("manifest:      none (%v)\n", err)
-		return nil
+		printHoldStatus(hold, holdErr)
+		return holdErr
 	}
 	fmt.Println("local image:  ", m.ImageTag())
 	fmt.Printf("packages:      %d layered\n", len(m.Packages))
 	fmt.Println("schedule:     ", m.OnCalendar())
+	printHoldStatus(hold, holdErr)
 	_ = host.Systemctl("--no-pager", "status", factory.TimerName)
+	return holdErr
+}
+
+func printHoldStatus(hold *manifest.HoldRecord, holdErr error) {
+	if holdErr != nil {
+		fmt.Printf("rollback hold: ERROR (%v)\n", holdErr)
+		return
+	}
+	if hold == nil {
+		return
+	}
+	fmt.Println("rollback hold: active")
+	fmt.Println("  rejected derived:", hold.DerivedDigest)
+	if hold.Base != "" {
+		fmt.Println("  rejected base:   ", hold.Base)
+	}
+	if hold.ManifestDigest != "" {
+		fmt.Println("  manifest digest: ", hold.ManifestDigest)
+	}
+	fmt.Println("  recorded at:     ", hold.Created)
+}
+
+func cmdRollback(dir string, args []string, clearFlag, statusFlag bool) error {
+	if len(args) > 0 {
+		return fmt.Errorf("rollback takes no positional arguments (use --clear or --status)")
+	}
+	if clearFlag && statusFlag {
+		return fmt.Errorf("cannot combine --clear with --status")
+	}
+	if clearFlag {
+		cleared, err := manifest.ClearHold(dir)
+		if err != nil {
+			return err
+		}
+		if !cleared {
+			fmt.Println("no active rollback hold")
+			return nil
+		}
+		fmt.Println("cleared rollback hold; future rebuilds may apply again")
+		return nil
+	}
+	if statusFlag {
+		hold, err := manifest.LoadHold(dir)
+		if err != nil {
+			return fmt.Errorf("rollback hold is unreadable: %w (run `remora rollback --clear` to remove it)", err)
+		}
+		if hold == nil {
+			fmt.Println("no active rollback hold")
+			return nil
+		}
+		printHoldStatus(hold, nil)
+		return nil
+	}
+
+	m, err := manifest.Load(dir)
+	if err != nil {
+		return err
+	}
+	res, err := buildplan.Rollback(dir, m)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("recorded rollback hold for %s\n", res.Record.DerivedDigest)
+	if res.Record.Base != "" {
+		fmt.Printf("held base pin: %s\n", res.Record.Base)
+	}
+	switch {
+	case res.ExecutedBootcRollback:
+		fmt.Println("queued bootc rollback; reboot to enter the previous deployment")
+	case res.RollbackQueued:
+		fmt.Println("bootc rollback is already queued; reboot to enter the previous deployment")
+	default:
+		fmt.Println("booted deployment is already rolled back; future rebuilds will hold the rejected image")
+	}
+	fmt.Println("run `remora rollback --clear` to lift the hold manually")
 	return nil
 }
 
 // cmdApply rebases onto the locally built image — but only when doing so
-// would actually change anything.
+// would actually change anything and no rollback hold blocks it.
 //
 // Two things are going on here. First, the switch target carries a digest
 // (tag@sha256:...) rather than a bare tag: handing bootc the same image
@@ -328,17 +536,38 @@ func cmdApply(dir string, apply bool, softReboot string) error {
 	if err != nil {
 		return err
 	}
-	ref, noop, err := buildplan.ApplyPlan(m)
+	plan, err := buildplan.ApplyPlan(dir, m)
 	if err != nil {
 		return err
 	}
-	if noop {
-		tag, digest, _ := registry.SplitDigest(ref)
+	if plan.Held {
+		tag, digest, _ := registry.SplitDigest(plan.Ref)
+		fmt.Printf("%s (%s) is held by rollback (%s) — skipping switch (run `remora rollback --clear` to lift)\n",
+			tag, digest, plan.HoldReason)
+		return nil
+	}
+	if plan.Noop {
+		if plan.ClearHold {
+			if _, err := manifest.ClearHold(dir); err != nil {
+				return err
+			}
+			fmt.Println("cleared rollback hold")
+		}
+		tag, digest, _ := registry.SplitDigest(plan.Ref)
 		fmt.Printf("%s is already staged or booted (%s) — nothing to do\n", tag, digest)
 		return nil
 	}
-	fmt.Println("switching to", ref)
-	return bootc.BootcSwitch(ref, apply, softReboot)
+	fmt.Println("switching to", plan.Ref)
+	if err := bootc.BootcSwitch(plan.Ref, apply, softReboot); err != nil {
+		return err
+	}
+	if plan.ClearHold {
+		if _, err := manifest.ClearHold(dir); err != nil {
+			return err
+		}
+		fmt.Println("cleared rollback hold after switching to", plan.Ref)
+	}
+	return nil
 }
 
 // cmdUpgrade refreshes the pinned base digest from the registry and, unless
@@ -350,9 +579,48 @@ func cmdUpgrade(dir string, noBuild bool) error {
 	if err != nil {
 		return err
 	}
+	// Resolve the nixpkgs rev first so a failure leaves the base pin alone.
+	var nixOld, nixNew string
+	if m.Nix != nil {
+		nixOld, nixNew, err = buildplan.ResolveNixpkgs(m)
+		if err != nil {
+			return err
+		}
+	}
+	var inputUps []buildplan.NixInputUpdate
+	if m.Nix != nil {
+		inputUps, err = buildplan.ResolveNixInputs(m)
+		if err != nil {
+			return err
+		}
+	}
 	old, updated, err := buildplan.UpgradeBase(dir, m)
 	if err != nil {
 		return err
+	}
+	if m.Nix != nil {
+		if nixOld == nixNew {
+			fmt.Println("nixpkgs is up to date:", nixNew)
+		} else {
+			if err := buildplan.SaveNixpkgs(dir, m, nixNew); err != nil {
+				return err
+			}
+			fmt.Printf("nixpkgs updated: from %s to %s\n", nixOld, nixNew)
+		}
+		var moved []buildplan.NixInputUpdate
+		for _, u := range inputUps {
+			if u.Old == u.New {
+				fmt.Printf("nix input %s is up to date: %s\n", u.Name, u.New)
+			} else {
+				moved = append(moved, u)
+				fmt.Printf("nix input %s updated: from %s to %s\n", u.Name, u.Old, u.New)
+			}
+		}
+		if len(moved) > 0 {
+			if err := buildplan.SaveNixInputs(dir, m, moved); err != nil {
+				return err
+			}
+		}
 	}
 	if updated == old {
 		fmt.Println("base image is up to date:", old)

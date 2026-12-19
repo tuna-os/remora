@@ -169,11 +169,25 @@ image, so `bootc status` sees it and `bootc rollback` unwinds it. The profile
 is at `/nix/var/nix/profiles/remora`, and `/etc/profile.d/remora-nix.sh`
 puts its `bin` on `PATH`.
 
+Design and decisions: [proposal 0002](docs/proposals/0002-nix-packages.md).
+
 - The store is **read-only** at runtime. `nix profile install` on the running
   host cannot work; edit the manifest and rebuild instead.
 - There is no runtime GC. Paths leave the image when a rebuild drops them.
-- `nixpkgs` must name a commit, not a branch. Re-pinning it is a manual edit
-  for now.
+- `nixpkgs` must name a commit, not a branch. `remora upgrade` re-pins it:
+  it resolves the head of `nix.branch` (default `nixos-unstable`) with
+  `git ls-remote` and rewrites `nix.nixpkgs` in `remora.yaml`. Rewriting the
+  manifest does not preserve comments.
+- Extra flakes go under `nix.inputs`: a map of name to `{url, branch}`, where
+  `url` is `github:owner/repo/<40-hex rev>` (`nixpkgs` is a reserved name).
+  List their packages as `<input>#<attrpath>`; a bare path still means
+  nixpkgs. `remora upgrade` re-pins each input that sets `branch`, and leaves
+  the others alone.
+- `remora install --nix ripgrep helix` and `remora remove --nix ripgrep` edit
+  `nix.packages` (attribute paths, validated) and rebuild, honouring
+  `--no-build`. `install --nix` needs an existing `nix:` section with a pinned
+  `nixpkgs`; it never creates one. Removing the last package drops the whole
+  `nix:` section, and with it the Nix layer.
 - Editing `packages:` does not rebuild the Nix closure, and editing `nix:`
   does not rebuild the package layer.
 - The Containerfile gains one more `<<'REMORA_EOF'` heredoc (in the Nix
@@ -267,8 +281,8 @@ The `extra_run` commands run before the packages are installed, so the repositor
 ### Lockfiles
 
 Where the base image's package manager can resolve a package list to an exact
-set, remora does that first and writes `remora.lock.yaml` into the build
-context, which the Containerfile `COPY`s and installs from.
+set, remora does that first and writes `/etc/remora/remora.lock.yaml` into the
+build context, which the Containerfile `COPY`s and installs from.
 
 This is what makes an unchanged rebuild free. Without it the build layer's
 cache key is the literal string `dnf -y install htop vim`, which never changes
@@ -277,18 +291,96 @@ yesterday's. With a lockfile the cache key is the *resolved set*: nothing
 changed upstream ⇒ byte-identical lockfile ⇒ the `COPY` hits cache ⇒ identical
 image digest ⇒ `remora apply` skips the rebase entirely.
 
-Today this is implemented for **dnf**, using
-[`dnf5 manifest`](https://github.com/rpm-software-management/dnf5)
-(`dnf5-plugin-manifest`). Resolution runs in a container started from the base
-image, never on the host — the base image's repositories and installed set are
-what the build will actually see.
+#### Format and behavior
 
-It is entirely best-effort. If podman is missing, the plugin is not installed
-in the base image, or resolution fails, remora falls back to installing from
-the package list exactly as it did before lockfiles existed, and says so on
-stderr. Package managers without a resolver always use that path. Resolution
-only runs when a build follows, so `remora generate` and
-`remora install --no-build` never pull the base image just to probe it.
+Today this is implemented for **dnf** (using
+[`dnf5 manifest`](https://github.com/rpm-software-management/dnf5) /
+`dnf5-plugin-manifest`) and **apt** (using `apt-get` simulation). Resolution
+runs in a container started from the pinned base image, never on the host — the
+base image's repositories and installed set are what the build will actually see.
+
+Remora delegates the lockfile format directly to the package manager rather
+than maintaining its own schema: `dnf5 manifest new --use-system --refresh`
+resolves `packages:` (plus their missing dependencies) against the packages
+already present in the base image and writes `dnf5`'s native YAML manifest to
+`/etc/remora/remora.lock.yaml`, caching repository metadata on the host under
+`/var/cache/remora/libdnf5`. During the image build, the generated
+Containerfile `COPY`s `remora.lock.yaml` into `/run/remora/remora.lock.yaml`,
+runs `dnf5 manifest install --assumeyes --manifest /run/remora/remora.lock.yaml`,
+and then removes `/run/remora` so the lockfile itself is not left in the final
+image.
+
+An illustrative `remora.lock.yaml` (the exact fields and values are defined
+by dnf5, not remora; see the
+[dnf5 manifest documentation](https://dnf5.readthedocs.io/en/latest/dnf5.8.html)
+and `dnf5 manifest --help` in your base image for the authoritative schema):
+
+```yaml
+document: rpm-package-manifest
+version: 0.0.1
+data:
+  packages:
+    install:
+      - name: htop
+        repo_id: fedora
+        arches:
+          x86_64:
+            nevra: htop-3.3.0-3.fc42.x86_64
+            checksum: sha256:<digest>
+            size: 189000
+```
+
+Each entry pins a package to an exact NEVRA, with the repository it came from
+and a checksum, so `dnf5 manifest install` fetches precisely those RPMs. Because
+the file lists only that resolved set, an unchanged set produces a
+byte-identical lockfile — which is what gives the no-op rebuild guarantee.
+
+#### When it is written and refreshed
+
+When `packages:` is non-empty and `lockfile: false` is not set in `remora.yaml`:
+
+- **Written / refreshed**: `remora build`, `remora install`, and
+  `remora remove` (without `--no-build`), as well as `remora upgrade` and
+  `remora rebase` (both with and without `--no-build`, because the base pin
+  changed — `remora-build.service` runs `remora upgrade --no-build` in
+  `ExecStartPre` right before `podman build`). Each run resolves fresh against
+  the current pinned base with `--refresh` and replaces `remora.lock.yaml`
+  atomically, so you never need to delete the lockfile by hand after a base
+  upgrade or package change.
+- **Not written (and any existing lockfile removed)**: `remora init`,
+  `remora generate`, `remora install --no-build`, and
+  `remora remove --no-build` skip resolution so they do not pull or start the
+  base image just to probe it, and clear any previous `remora.lock.yaml` so an
+  older resolved set cannot survive unverified. Empty `packages:`,
+  `lockfile: false`, and package managers without a resolver also clear any
+  stale lockfile.
+
+#### Fallback and troubleshooting
+
+Resolution is entirely best-effort. When it cannot run or fails, remora deletes
+any stale `remora.lock.yaml`, falls back to installing directly from `packages:`
+(printing `..., spec list)` instead of `..., lockfile)`), and explains why on
+stderr:
+
+- **Unavailable** (`podman` missing on the host, or `dnf5` /
+  `dnf5-plugin-manifest` missing in the base image):
+  `remora: dnf5 manifest is unavailable in <base>; installing from the package list instead`
+- **Resolution error** (for example an unreachable repository or unknown
+  package): `dnf5 manifest new` output is streamed to stderr, followed by
+  `remora: dnf5 manifest failed (<error>); installing from the package list instead`
+
+For scheduled or service builds, inspect `journalctl -u remora-build.service` to
+see the stderr diagnostics. Set `lockfile: false` in `/etc/remora/remora.yaml`
+to opt out of resolution explicitly.
+
+#### Manual edits unsupported
+
+`remora.lock.yaml` is generated build state — **manual edits are
+unsupported**. Any hand-edited changes are overwritten or deleted on the next
+`remora` reconciliation (`build`, `install`, `remove`, `upgrade`, `rebase`,
+`generate`, or scheduled `remora-build.service` run). To change layered
+packages, use `remora install` / `remora remove` or edit `packages:` in
+`/etc/remora/remora.yaml`.
 
 ## Package-manager shims
 
@@ -326,13 +418,20 @@ needed on those systems, and no linkage in either direction: it's one
 | `remora upgrade` | Refresh the pinned base digest, then rebuild + rebase |
 | `remora rebase IMAGE` | Point the manifest at a new base image, then rebuild |
 | `remora rebase --previous` | Go back to the base pinned before the last upgrade/rebase (kept in `/etc/remora/base.previous`), then rebuild |
+| `remora rollback [--clear \| --status]` | Roll back to the previous deployment and hold the rejected build across rebuilds/restarts (`--status` to inspect, `--clear` to lift) |
 | `remora enable` / `disable` | Turn automatic rebuilds on/off: the timer and, where uupd is installed, the uupd hook |
 | `remora status` | Booted image, manifest summary, timer state |
 | `remora generate` | Reconcile the Containerfile, build quadlet, and timer without building |
 | `remora shims [--remove]` | Install/remove package-manager interception |
 
 `--no-build` on install/remove/upgrade/rebase edits state without triggering a
-build; `--dir` overrides the state directory (useful for tests/CI).
+build; `--dir` overrides the state directory (useful for tests/CI). The
+installed quadlet and timer follow the state directory that `remora init` set
+them up for. A command given another `--dir` writes the build context of that
+directory. It leaves installed units unchanged and prints a warning that names
+their directory.
+`--verbose` (or `REMORA_DIAGNOSTICS=1`) emits structured `slog` diagnostic logs
+to stderr (useful for systemd runs via a unit drop-in).
 `--apply` and `--soft-reboot auto|required` on `apply` pass through to
 `bootc switch` to reboot immediately.
 
@@ -356,12 +455,23 @@ that `remora init` writes on hosts with uupd.
 
 ### When a rebuild goes wrong
 
-`bootc rollback` on its own does not stick here: it changes which deployment
-boots, but the next scheduled rebuild builds the same manifest from the same
-pinned base and stages it again. See
+`bootc rollback` on its own does not persist remora state: it changes which
+deployment boots, without telling remora which build failed. Use
+`sudo remora rollback` instead to queue `bootc rollback` and record a
+persistent hold (`/var/lib/remora/rollback.json`) against the rejected
+derived and base digests. While that hold is active, scheduled timer and uupd
+rebuilds will not re-apply the rejected build or walk back onto the held base
+digest. The hold is lifted automatically once `remora upgrade` finds the
+registry serving a different base digest (switching to a new build alone does
+not lift it), or you can clear it with
+`sudo remora rollback --clear` (inspect with `remora status` or
+`remora rollback --status`). See
 [runbooks/rollback-a-bad-remora-build.md](runbooks/rollback-a-bad-remora-build.md)
-for the full recovery procedure — stop the automation first, then roll back,
-then find and undo the input that broke.
+for the full recovery procedure.
+
+For diagnosing build failures, inspecting the generated `Containerfile`,
+debugging `podman build` manually, and checking timer logs, see the
+[troubleshooting guide](docs/troubleshooting.md).
 
 ## Building
 

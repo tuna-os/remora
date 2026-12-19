@@ -6,11 +6,13 @@ package manifest
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/tuna-os/remora/internal/pkgmgr"
 	"gopkg.in/yaml.v3"
@@ -59,11 +61,48 @@ type Nix struct {
 	// against, e.g. github:NixOS/nixpkgs/<40-hex rev>. It must name a
 	// commit, not a branch: the pin is what makes the layer reproducible.
 	Nixpkgs string `yaml:"nixpkgs"`
+	// Branch is the nixpkgs branch `remora upgrade` re-pins to. Empty means
+	// DefaultNixBranch.
+	Branch string `yaml:"branch,omitempty"`
 	// Packages are attribute paths in Nixpkgs (ripgrep, python3Packages.requests).
 	Packages []string `yaml:"packages"`
+	// Inputs are extra pinned flakes, keyed by input name. A package refers to
+	// one as <input>#<attrpath>; a bare attribute path still means Nixpkgs.
+	Inputs map[string]NixInput `yaml:"inputs,omitempty"`
 }
 
+// NixInput is one extra flake input: a commit-pinned github: ref and the
+// branch `remora upgrade` follows. Without Branch the input is never re-pinned.
+type NixInput struct {
+	URL    string `yaml:"url"`
+	Branch string `yaml:"branch,omitempty"`
+}
+
+// nixInputName is a flake input name; "nixpkgs" is reserved.
+var nixInputName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+
+// validNixPackage checks a bare attribute path or <input>#<attrpath> against
+// the declared inputs.
+func (n *Nix) validNixPackage(p string) error {
+	attr := p
+	if in, a, ok := strings.Cut(p, "#"); ok {
+		if _, found := n.Inputs[in]; !found {
+			return fmt.Errorf("nix package %q refers to undeclared input %q", p, in)
+		}
+		attr = a
+	}
+	if !nixAttrPath.MatchString(attr) {
+		return fmt.Errorf("nix package %q is not a plain attribute path (letters, digits, _, -, and . only)", p)
+	}
+	return nil
+}
+
+// DefaultNixBranch is the nixpkgs branch used when nix.branch is unset.
+const DefaultNixBranch = "nixos-unstable"
+
 var (
+	// nixBranch is a git branch name, never starting with "-".
+	nixBranch = regexp.MustCompile(`^[A-Za-z0-9._/][A-Za-z0-9._/-]*$`)
 	// nixpkgsPin accepts a flake reference locked to a full commit.
 	nixpkgsPin = regexp.MustCompile(`^github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[0-9a-f]{40}$`)
 	// nixAttrPath is a dotted attribute path. The set is narrower than Nix's
@@ -71,40 +110,84 @@ var (
 	nixAttrPath = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*$`)
 )
 
+// BranchOrDefault returns the branch to re-pin against.
+func (n *Nix) BranchOrDefault() string {
+	if n.Branch != "" {
+		return n.Branch
+	}
+	return DefaultNixBranch
+}
+
 // Path returns the manifest path inside dir.
 func Path(dir string) string { return filepath.Join(dir, "remora.yaml") }
 
 // Load reads and validates the manifest in dir.
 func Load(dir string) (*Manifest, error) {
-	data, err := os.ReadFile(Path(dir))
+	start := time.Now()
+	path := Path(dir)
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		logFailure("manifest.load", dir, "manifest_read_error", start, err)
+		return nil, fmt.Errorf("loading manifest %s: %w", path, err)
 	}
 	var m Manifest
 	if err := yaml.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("parsing %s: %w", Path(dir), err)
+		logFailure("manifest.load", dir, "manifest_parse_error", start, err)
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	if err := m.Validate(); err != nil {
-		return nil, err
+		logFailure("manifest.load", dir, "manifest_validation_error", start, err)
+		return nil, fmt.Errorf("validating manifest %s: %w", path, err)
 	}
+	slog.Debug("loaded manifest",
+		"phase", "manifest.load",
+		"dir", dir,
+		"packages", len(m.Packages),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return &m, nil
 }
 
 // Save writes the manifest to dir, creating it if needed.
 func (m *Manifest) Save(dir string) error {
+	start := time.Now()
 	if err := m.Validate(); err != nil {
-		return err
+		logFailure("manifest.save", dir, "manifest_validation_error", start, err)
+		return fmt.Errorf("validating manifest: %w", err)
 	}
+	path := Path(dir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		logFailure("manifest.save", dir, "manifest_write_error", start, err)
+		return fmt.Errorf("saving manifest %s: %w", path, err)
 	}
 	data, err := yaml.Marshal(m)
 	if err != nil {
-		return err
+		logFailure("manifest.save", dir, "manifest_encode_error", start, err)
+		return fmt.Errorf("encoding manifest: %w", err)
 	}
 	header := "# remora manifest — packages and customizations layered on the booted image.\n" +
 		"# Rebuilds happen locally (podman) and apply via bootc switch; see remora(1).\n"
-	return os.WriteFile(Path(dir), append([]byte(header), data...), 0o644)
+	if err := os.WriteFile(path, append([]byte(header), data...), 0o644); err != nil {
+		logFailure("manifest.save", dir, "manifest_write_error", start, err)
+		return fmt.Errorf("saving manifest %s: %w", path, err)
+	}
+	slog.Debug("saved manifest",
+		"phase", "manifest.save",
+		"dir", dir,
+		"packages", len(m.Packages),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
+}
+
+func logFailure(phase, dir, category string, start time.Time, err error) {
+	slog.Debug("manifest operation failed",
+		"phase", phase,
+		"dir", dir,
+		"error_category", category,
+		"duration_ms", time.Since(start).Milliseconds(),
+		"err", err,
+	)
 }
 
 // ImageTag returns the local image tag the factory builds.
@@ -149,6 +232,49 @@ func (m *Manifest) RemovePackages(pkgs []string) []string {
 	return removed
 }
 
+// AddNixPackages appends Nix attribute paths to the nix section, skipping
+// duplicates, and returns the ones added. Every path is validated before
+// anything changes. It never creates the section: that needs a pinned nixpkgs.
+func (m *Manifest) AddNixPackages(pkgs []string) ([]string, error) {
+	if m.Nix == nil {
+		return nil, fmt.Errorf("no nix: section in the manifest — add one with a pinned nixpkgs (nix.nixpkgs: github:NixOS/nixpkgs/<40-hex rev>) first")
+	}
+	for _, p := range pkgs {
+		if err := m.Nix.validNixPackage(p); err != nil {
+			return nil, err
+		}
+	}
+	var added []string
+	for _, p := range pkgs {
+		if slices.Contains(m.Nix.Packages, p) {
+			continue
+		}
+		m.Nix.Packages = append(m.Nix.Packages, p)
+		added = append(added, p)
+	}
+	return added, nil
+}
+
+// RemoveNixPackages removes attribute paths and returns the ones actually
+// removed. When none are left the nix section is dropped (m.Nix = nil), since
+// an empty one does not validate.
+func (m *Manifest) RemoveNixPackages(pkgs []string) []string {
+	if m.Nix == nil {
+		return nil
+	}
+	var removed []string
+	for _, p := range pkgs {
+		if i := slices.Index(m.Nix.Packages, p); i >= 0 {
+			m.Nix.Packages = slices.Delete(m.Nix.Packages, i, i+1)
+			removed = append(removed, p)
+		}
+	}
+	if len(m.Nix.Packages) == 0 {
+		m.Nix = nil
+	}
+	return removed
+}
+
 // Validate rejects manifests the generator can't act on. Package names are
 // checked against shell metacharacters because they are interpolated into
 // the generated Containerfile RUN line.
@@ -166,12 +292,26 @@ func (m *Manifest) Validate() error {
 		if !nixpkgsPin.MatchString(m.Nix.Nixpkgs) {
 			return fmt.Errorf("nix.nixpkgs must pin a commit, like github:NixOS/nixpkgs/<40-hex rev>, got %q", m.Nix.Nixpkgs)
 		}
+		if m.Nix.Branch != "" && !nixBranch.MatchString(m.Nix.Branch) {
+			return fmt.Errorf("nix.branch %q is not a plain branch name (letters, digits, ., _, /, - only; no leading -)", m.Nix.Branch)
+		}
 		if len(m.Nix.Packages) == 0 {
 			return fmt.Errorf("nix.packages must list at least one attribute path")
 		}
+		for name, in := range m.Nix.Inputs {
+			if !nixInputName.MatchString(name) || name == "nixpkgs" {
+				return fmt.Errorf("nix.inputs name %q must match [A-Za-z_][A-Za-z0-9_-]* and not be nixpkgs", name)
+			}
+			if !nixpkgsPin.MatchString(in.URL) {
+				return fmt.Errorf("nix.inputs.%s.url must pin a commit, like github:owner/repo/<40-hex rev>, got %q", name, in.URL)
+			}
+			if in.Branch != "" && !nixBranch.MatchString(in.Branch) {
+				return fmt.Errorf("nix.inputs.%s.branch %q is not a plain branch name (letters, digits, ., _, /, - only; no leading -)", name, in.Branch)
+			}
+		}
 		for _, p := range m.Nix.Packages {
-			if !nixAttrPath.MatchString(p) {
-				return fmt.Errorf("nix package %q is not a plain attribute path (letters, digits, _, -, and . only)", p)
+			if err := m.Nix.validNixPackage(p); err != nil {
+				return err
 			}
 		}
 	}
@@ -206,15 +346,28 @@ func LoadBase(dir string) string {
 // pin, the old one is kept in base.previous for rollback; re-saving the same
 // pin leaves base.previous untouched so it still names the last distinct base.
 func SaveBase(dir, ref string) error {
+	start := time.Now()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		logFailure("base.pin", dir, "state_write_error", start, err)
+		return fmt.Errorf("saving base pin: %w", err)
 	}
 	if current := LoadBase(dir); current != "" && current != ref {
 		if err := os.WriteFile(BasePreviousPath(dir), []byte(current+"\n"), 0o644); err != nil {
-			return err
+			logFailure("base.pin", dir, "state_write_error", start, err)
+			return fmt.Errorf("saving previous base pin: %w", err)
 		}
 	}
-	return os.WriteFile(BasePath(dir), []byte(ref+"\n"), 0o644)
+	if err := os.WriteFile(BasePath(dir), []byte(ref+"\n"), 0o644); err != nil {
+		logFailure("base.pin", dir, "state_write_error", start, err)
+		return fmt.Errorf("saving base pin: %w", err)
+	}
+	slog.Debug("saved base pin",
+		"phase", "base.pin",
+		"dir", dir,
+		"ref", ref,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
 }
 
 // BasePreviousPath returns the path of the previous pinned-base file inside dir.
