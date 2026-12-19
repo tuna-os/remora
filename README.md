@@ -296,6 +296,31 @@ runs `dnf5 manifest install --assumeyes --manifest /run/remora/remora.lock.yaml`
 and then removes `/run/remora` so the lockfile itself is not left in the final
 image.
 
+An illustrative `remora.lock.yaml` (the exact fields and values are defined
+by dnf5, not remora; see the
+[dnf5 manifest documentation](https://dnf5.readthedocs.io/en/latest/dnf5.8.html)
+and `dnf5 manifest --help` in your base image for the authoritative schema):
+
+```yaml
+document: rpm-package-manifest
+version: 0.0.1
+data:
+  packages:
+    install:
+      - name: htop
+        repo_id: fedora
+        arches:
+          x86_64:
+            nevra: htop-3.3.0-3.fc42.x86_64
+            checksum: sha256:<digest>
+            size: 189000
+```
+
+Each entry pins a package to an exact NEVRA, with the repository it came from
+and a checksum, so `dnf5 manifest install` fetches precisely those RPMs. Because
+the file lists only that resolved set, an unchanged set produces a
+byte-identical lockfile — which is what gives the no-op rebuild guarantee.
+
 #### When it is written and refreshed
 
 When `packages:` is non-empty and `lockfile: false` is not set in `remora.yaml`:
