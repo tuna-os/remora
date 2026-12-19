@@ -1,0 +1,247 @@
+package manifest
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestHoldPathMapping(t *testing.T) {
+	if got, want := HoldPath(DefaultDir), filepath.Join(DefaultHoldDir, HoldFile); got != want {
+		t.Errorf("HoldPath(%q) = %q, want %q", DefaultDir, got, want)
+	}
+	if got, want := HoldPath(DefaultDir+"/"), filepath.Join(DefaultHoldDir, HoldFile); got != want {
+		t.Errorf("HoldPath(%q) = %q, want %q", DefaultDir+"/", got, want)
+	}
+	custom := "/tmp/remora-test"
+	if got, want := HoldPath(custom), filepath.Join(custom, HoldFile); got != want {
+		t.Errorf("HoldPath(%q) = %q, want %q", custom, got, want)
+	}
+}
+
+func TestHoldRoundTripAndClear(t *testing.T) {
+	dir := t.TempDir()
+	hold, err := LoadHold(dir)
+	if err != nil {
+		t.Fatalf("LoadHold empty dir: %v", err)
+	}
+	if hold != nil {
+		t.Fatalf("LoadHold empty dir = %+v, want nil", hold)
+	}
+
+	want := HoldRecord{
+		DerivedDigest:  "sha256:badderived",
+		Base:           "quay.io/fedora/fedora-bootc@sha256:badbase",
+		ManifestDigest: "sha256:manifest1",
+	}
+	if err := SaveHold(dir, want); err != nil {
+		t.Fatalf("SaveHold: %v", err)
+	}
+
+	got, err := LoadHold(dir)
+	if err != nil {
+		t.Fatalf("LoadHold: %v", err)
+	}
+	if got == nil {
+		t.Fatal("LoadHold returned nil after SaveHold")
+	}
+	if got.Format != HoldFormat || got.DerivedDigest != want.DerivedDigest || got.Base != want.Base || got.ManifestDigest != want.ManifestDigest || got.Created == "" {
+		t.Errorf("LoadHold = %+v, want %+v with Format=%d and Created set", got, want, HoldFormat)
+	}
+
+	cleared, err := ClearHold(dir)
+	if err != nil {
+		t.Fatalf("ClearHold: %v", err)
+	}
+	if !cleared {
+		t.Error("ClearHold reported cleared=false, want true")
+	}
+	clearedAgain, err := ClearHold(dir)
+	if err != nil {
+		t.Fatalf("second ClearHold: %v", err)
+	}
+	if clearedAgain {
+		t.Error("second ClearHold reported cleared=true, want false")
+	}
+	after, err := LoadHold(dir)
+	if err != nil || after != nil {
+		t.Errorf("LoadHold after clear = (%+v, %v), want (nil, nil)", after, err)
+	}
+}
+
+func TestHoldMatches(t *testing.T) {
+	h := &HoldRecord{
+		DerivedDigest:  "sha256:badderived",
+		Base:           "quay.io/fedora/fedora-bootc@sha256:badbase",
+		ManifestDigest: "sha256:badinputs",
+	}
+	cases := []struct {
+		name, derived, base, inputs string
+		want                        bool
+	}{
+		{"exact derived match", "sha256:badderived", "other@sha256:new", "sha256:newinputs", true},
+		{"same base and inputs even with new derived", "sha256:otherderived", "quay.io/fedora/fedora-bootc@sha256:badbase", "sha256:badinputs", true},
+		{"new base and new derived", "sha256:newderived", "quay.io/fedora/fedora-bootc@sha256:newbase", "sha256:badinputs", false},
+		{"new inputs and new derived", "sha256:newderived", "quay.io/fedora/fedora-bootc@sha256:badbase", "sha256:newinputs", false},
+	}
+	for _, c := range cases {
+		got, _ := h.Matches(c.derived, c.base, c.inputs)
+		if got != c.want {
+			t.Errorf("%s: Matches = %v, want %v", c.name, got, c.want)
+		}
+	}
+	if got, _ := (*HoldRecord)(nil).Matches("sha256:badderived", "", ""); got {
+		t.Error("nil HoldRecord matched")
+	}
+}
+
+func TestLoadHoldRejectsMalformedAndUnsafeState(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+	}{
+		{"empty file", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, "")
+		}},
+		{"invalid json", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, "{not-json")
+		}},
+		{"json null", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, "null")
+		}},
+		{"unsupported format", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, `{"format":99,"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:abc"}`)
+		}},
+		{"missing derived digest", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, `{"format":1,"created":"2026-10-27T00:00:00Z"}`)
+		}},
+		{"invalid derived digest", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, `{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"notadigest"}`)
+		}},
+		{"invalid created timestamp", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, `{"format":1,"created":"yesterday","derived_digest":"sha256:abc"}`)
+		}},
+		{"invalid manifest digest", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, `{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:abc","manifest_digest":"bad"}`)
+		}},
+		{"oversized file", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, strings.Repeat(" ", maxHoldRecordSize+10))
+		}},
+		{"symlink hold file", func(t *testing.T, dir string) {
+			target := filepath.Join(dir, "target.json")
+			if err := os.WriteFile(target, []byte(`{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:abc"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, HoldPath(dir)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"directory at hold path", func(t *testing.T, dir string) {
+			if err := os.Mkdir(HoldPath(dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			c.setup(t, dir)
+			hold, err := LoadHold(dir)
+			if err == nil {
+				t.Fatalf("LoadHold succeeded (%+v), want fail-closed error", hold)
+			}
+		})
+	}
+}
+
+func TestClearHoldDeletesMalformedRegularFileButRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	writeRawHold(t, dir, "{corrupt")
+	cleared, err := ClearHold(dir)
+	if err != nil {
+		t.Fatalf("ClearHold on malformed regular file: %v", err)
+	}
+	if !cleared {
+		t.Fatal("ClearHold reported false on malformed regular file")
+	}
+
+	dir2 := t.TempDir()
+	target := filepath.Join(dir2, "target.json")
+	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, HoldPath(dir2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClearHold(dir2); err == nil {
+		t.Fatal("ClearHold removed a symlink, want error")
+	}
+}
+
+func TestInputsDigestTracksBuildInputsOnly(t *testing.T) {
+	dir := t.TempDir()
+	m := &Manifest{Packages: []string{"htop"}, Schedule: "daily"}
+	d1, err := InputsDigest(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Schedule changes and system_files/.gitkeep do not alter the built image.
+	m.Schedule = "weekly"
+	if err := os.MkdirAll(filepath.Join(dir, "system_files"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "system_files", ".gitkeep"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := InputsDigest(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d2 != d1 {
+		t.Errorf("InputsDigest changed on schedule/.gitkeep: %q vs %q", d2, d1)
+	}
+
+	// Changing packages, build_files, or system_files changes InputsDigest.
+	m.Packages = append(m.Packages, "vim")
+	d3, err := InputsDigest(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d3 == d1 {
+		t.Error("InputsDigest did not change after adding a package")
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, "build_files"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "build_files", "10-custom.sh"), []byte("#!/bin/sh\necho hi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d4, err := InputsDigest(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d4 == d3 {
+		t.Error("InputsDigest did not change after adding build_files script")
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "system_files", "etc.conf"), []byte("k=v\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d5, err := InputsDigest(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d5 == d4 {
+		t.Error("InputsDigest did not change after adding system_files overlay")
+	}
+}
+
+func writeRawHold(t *testing.T, dir, content string) {
+	t.Helper()
+	if err := os.WriteFile(HoldPath(dir), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -40,6 +40,9 @@ Commands:
   upgrade              Refresh the pinned base digest, then rebuild
   rebase IMAGE         Point the manifest at a new base image, then rebuild
   rebase --previous    Point the manifest back at the base pinned before the last change
+  rollback             Roll back to the previous deployment and hold the bad build
+  rollback --clear     Clear an active rollback hold without changing deployments
+  rollback --status    Show any active rollback hold
   enable               Enable the automatic rebuild timer (and uupd hook, if uupd is present)
   disable              Disable the automatic rebuild timer and remove the uupd hook
   status               Show booted image, manifest, and timer state
@@ -52,6 +55,8 @@ Flags:
   --no-build           With install/remove/upgrade/rebase: update state only
   --nix                With install/remove: edit nix.packages instead of packages
   --remove             With shims: uninstall the shims
+  --clear              With rollback: remove an active rollback hold
+  --status             With rollback: show any active rollback hold
   --apply              With apply/build: reboot immediately after switching
   --soft-reboot MODE   With apply/build: soft reboot, MODE is auto or required
   --verbose            Emit structured diagnostic logs to stderr (or REMORA_DIAGNOSTICS=1)
@@ -97,6 +102,8 @@ func run(args []string) error {
 	dir := manifest.DefaultDir
 	noBuild := false
 	removeFlag := false
+	clearFlag := false
+	statusFlag := false
 	nixFlag := false
 	applyFlag := false
 	softReboot := ""
@@ -114,6 +121,10 @@ func run(args []string) error {
 			noBuild = true
 		case "--remove":
 			removeFlag = true
+		case "--clear":
+			clearFlag = true
+		case "--status":
+			statusFlag = true
 		case "--nix":
 			nixFlag = true
 		case "--apply":
@@ -163,6 +174,8 @@ func run(args []string) error {
 		return cmdUpgrade(dir, noBuild)
 	case "rebase":
 		return cmdRebase(dir, cmdArgs, noBuild)
+	case "rollback":
+		return cmdRollback(dir, cmdArgs, clearFlag, statusFlag)
 	case "generate":
 		return cmdBuild(dir, false)
 	case "enable":
@@ -417,20 +430,98 @@ func cmdStatus(dir string) error {
 	} else {
 		fmt.Println("booted image:  (not a bootc system?)")
 	}
+	hold, holdErr := manifest.LoadHold(dir)
 	m, err := manifest.Load(dir)
 	if err != nil {
 		fmt.Printf("manifest:      none (%v)\n", err)
-		return nil
+		printHoldStatus(hold, holdErr)
+		return holdErr
 	}
 	fmt.Println("local image:  ", m.ImageTag())
 	fmt.Printf("packages:      %d layered\n", len(m.Packages))
 	fmt.Println("schedule:     ", m.OnCalendar())
+	printHoldStatus(hold, holdErr)
 	_ = host.Systemctl("--no-pager", "status", factory.TimerName)
+	return holdErr
+}
+
+func printHoldStatus(hold *manifest.HoldRecord, holdErr error) {
+	if holdErr != nil {
+		fmt.Printf("rollback hold: ERROR (%v)\n", holdErr)
+		return
+	}
+	if hold == nil {
+		return
+	}
+	fmt.Println("rollback hold: active")
+	fmt.Println("  rejected derived:", hold.DerivedDigest)
+	if hold.Base != "" {
+		fmt.Println("  rejected base:   ", hold.Base)
+	}
+	if hold.ManifestDigest != "" {
+		fmt.Println("  manifest digest: ", hold.ManifestDigest)
+	}
+	fmt.Println("  recorded at:     ", hold.Created)
+}
+
+func cmdRollback(dir string, args []string, clearFlag, statusFlag bool) error {
+	if len(args) > 0 {
+		return fmt.Errorf("rollback takes no positional arguments (use --clear or --status)")
+	}
+	if clearFlag && statusFlag {
+		return fmt.Errorf("cannot combine --clear with --status")
+	}
+	if clearFlag {
+		cleared, err := manifest.ClearHold(dir)
+		if err != nil {
+			return err
+		}
+		if !cleared {
+			fmt.Println("no active rollback hold")
+			return nil
+		}
+		fmt.Println("cleared rollback hold; future rebuilds may apply again")
+		return nil
+	}
+	if statusFlag {
+		hold, err := manifest.LoadHold(dir)
+		if err != nil {
+			return fmt.Errorf("rollback hold is unreadable: %w (run `remora rollback --clear` to remove it)", err)
+		}
+		if hold == nil {
+			fmt.Println("no active rollback hold")
+			return nil
+		}
+		printHoldStatus(hold, nil)
+		return nil
+	}
+
+	m, err := manifest.Load(dir)
+	if err != nil {
+		return err
+	}
+	res, err := buildplan.Rollback(dir, m)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("recorded rollback hold for %s\n", res.Record.DerivedDigest)
+	if res.Record.Base != "" {
+		fmt.Printf("held base pin: %s\n", res.Record.Base)
+	}
+	switch {
+	case res.ExecutedBootcRollback:
+		fmt.Println("queued bootc rollback; reboot to enter the previous deployment")
+	case res.RollbackQueued:
+		fmt.Println("bootc rollback is already queued; reboot to enter the previous deployment")
+	default:
+		fmt.Println("booted deployment is already rolled back; future rebuilds will hold the rejected image")
+	}
+	fmt.Println("run `remora rollback --clear` to lift the hold manually")
 	return nil
 }
 
 // cmdApply rebases onto the locally built image — but only when doing so
-// would actually change anything.
+// would actually change anything and no rollback hold blocks it.
 //
 // Two things are going on here. First, the switch target carries a digest
 // (tag@sha256:...) rather than a bare tag: handing bootc the same image
@@ -445,17 +536,38 @@ func cmdApply(dir string, apply bool, softReboot string) error {
 	if err != nil {
 		return err
 	}
-	ref, noop, err := buildplan.ApplyPlan(m)
+	plan, err := buildplan.ApplyPlan(dir, m)
 	if err != nil {
 		return err
 	}
-	if noop {
-		tag, digest, _ := registry.SplitDigest(ref)
+	if plan.Held {
+		tag, digest, _ := registry.SplitDigest(plan.Ref)
+		fmt.Printf("%s (%s) is held by rollback (%s) — skipping switch (run `remora rollback --clear` to lift)\n",
+			tag, digest, plan.HoldReason)
+		return nil
+	}
+	if plan.Noop {
+		if plan.ClearHold {
+			if _, err := manifest.ClearHold(dir); err != nil {
+				return err
+			}
+			fmt.Println("cleared rollback hold")
+		}
+		tag, digest, _ := registry.SplitDigest(plan.Ref)
 		fmt.Printf("%s is already staged or booted (%s) — nothing to do\n", tag, digest)
 		return nil
 	}
-	fmt.Println("switching to", ref)
-	return bootc.BootcSwitch(ref, apply, softReboot)
+	fmt.Println("switching to", plan.Ref)
+	if err := bootc.BootcSwitch(plan.Ref, apply, softReboot); err != nil {
+		return err
+	}
+	if plan.ClearHold {
+		if _, err := manifest.ClearHold(dir); err != nil {
+			return err
+		}
+		fmt.Println("cleared rollback hold after switching to", plan.Ref)
+	}
+	return nil
 }
 
 // cmdUpgrade refreshes the pinned base digest from the registry and, unless

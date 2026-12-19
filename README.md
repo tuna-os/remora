@@ -340,6 +340,7 @@ needed on those systems, and no linkage in either direction: it's one
 | `remora upgrade` | Refresh the pinned base digest, then rebuild + rebase |
 | `remora rebase IMAGE` | Point the manifest at a new base image, then rebuild |
 | `remora rebase --previous` | Go back to the base pinned before the last upgrade/rebase (kept in `/etc/remora/base.previous`), then rebuild |
+| `remora rollback [--clear \| --status]` | Roll back to the previous deployment and hold the rejected build across rebuilds/restarts (`--status` to inspect, `--clear` to lift) |
 | `remora enable` / `disable` | Turn automatic rebuilds on/off: the timer and, where uupd is installed, the uupd hook |
 | `remora status` | Booted image, manifest summary, timer state |
 | `remora generate` | Reconcile the Containerfile, build quadlet, and timer without building |
@@ -376,12 +377,19 @@ that `remora init` writes on hosts with uupd.
 
 ### When a rebuild goes wrong
 
-`bootc rollback` on its own does not stick here: it changes which deployment
-boots, but the next scheduled rebuild builds the same manifest from the same
-pinned base and stages it again. See
+`bootc rollback` on its own does not persist remora state: it changes which
+deployment boots, without telling remora which build failed. Use
+`sudo remora rollback` instead to queue `bootc rollback` and record a
+persistent hold (`/var/lib/remora/rollback.json`) against the rejected
+derived and base digests. While that hold is active, scheduled timer and uupd
+rebuilds will not re-apply the rejected build or walk back onto the held base
+digest. The hold is lifted automatically once `remora upgrade` finds the
+registry serving a different base digest (switching to a new build alone does
+not lift it), or you can clear it with
+`sudo remora rollback --clear` (inspect with `remora status` or
+`remora rollback --status`). See
 [runbooks/rollback-a-bad-remora-build.md](runbooks/rollback-a-bad-remora-build.md)
-for the full recovery procedure — stop the automation first, then roll back,
-then find and undo the input that broke.
+for the full recovery procedure.
 
 For diagnosing build failures, inspecting the generated `Containerfile`,
 debugging `podman build` manually, and checking timer logs, see the

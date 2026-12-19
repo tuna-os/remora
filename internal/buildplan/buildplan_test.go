@@ -415,15 +415,15 @@ func TestApplyPlanSkipsSwitchWhenDigestUnchanged(t *testing.T) {
 	for _, c := range cases {
 		putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
 		bootcStatus(t, c.staged, c.booted)
-		ref, noop, err := ApplyPlan(&manifest.Manifest{})
+		plan, err := ApplyPlan(t.TempDir(), &manifest.Manifest{})
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		if noop != c.noop {
-			t.Errorf("%s: noop = %v, want %v", c.name, noop, c.noop)
+		if plan.Noop != c.noop {
+			t.Errorf("%s: noop = %v, want %v", c.name, plan.Noop, c.noop)
 		}
-		if want := "localhost/remora:latest@sha256:built"; ref != want {
-			t.Errorf("%s: ref = %q, want the digest-pinned %q", c.name, ref, want)
+		if want := "localhost/remora:latest@sha256:built"; plan.Ref != want {
+			t.Errorf("%s: ref = %q, want the digest-pinned %q", c.name, plan.Ref, want)
 		}
 	}
 }
@@ -433,7 +433,7 @@ func TestApplyPlanSkipsSwitchWhenDigestUnchanged(t *testing.T) {
 func TestApplyPlanRequiresBuiltImage(t *testing.T) {
 	putOnPath(t, "podman", "#!/bin/sh\nexit 125\n")
 	putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
-	_, _, err := ApplyPlan(&manifest.Manifest{Image: "localhost/remora:test"})
+	_, err := ApplyPlan(t.TempDir(), &manifest.Manifest{Image: "localhost/remora:test"})
 	if err == nil || !strings.Contains(err.Error(), "run `remora build` first") {
 		t.Fatalf("err = %v, want the build-first error", err)
 	}
@@ -444,7 +444,7 @@ func TestApplyPlanRequiresBuiltImage(t *testing.T) {
 func TestApplyPlanBootcFailureIsAnError(t *testing.T) {
 	putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
 	putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
-	if _, _, err := ApplyPlan(&manifest.Manifest{}); err == nil {
+	if _, err := ApplyPlan(t.TempDir(), &manifest.Manifest{}); err == nil {
 		t.Fatal("expected an error when bootc status fails")
 	}
 }
@@ -557,6 +557,387 @@ func TestRebaseBaseRegistryFailureWritesNothing(t *testing.T) {
 	}
 	if got := manifest.LoadBase(dir); got != old {
 		t.Errorf("pin = %q, want it unchanged %q", got, old)
+	}
+}
+
+func bootcStatusFull(t *testing.T, staged, booted, rollback string, queued bool, argsLog string) {
+	t.Helper()
+	deployment := func(digest string) string {
+		return `{"image":{"image":{"image":"localhost/remora:latest","transport":"containers-storage"},"imageDigest":"` + digest + `"}}`
+	}
+	var parts []string
+	if staged != "" {
+		parts = append(parts, `"staged":`+deployment(staged))
+	}
+	if booted != "" {
+		parts = append(parts, `"booted":`+deployment(booted))
+	}
+	if rollback != "" {
+		parts = append(parts, `"rollback":`+deployment(rollback))
+	}
+	if queued {
+		parts = append(parts, `"rollbackQueued":true`)
+	}
+	logCmd := ""
+	if argsLog != "" {
+		logCmd = "echo \"$*\" >> " + argsLog + "\n"
+	}
+	script := "#!/bin/sh\n" + logCmd +
+		"if [ \"$1\" = \"status\" ]; then\n" +
+		"  cat <<'EOF'\n{\"status\":{" + strings.Join(parts, ",") + "}}\nEOF\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 0\n"
+	putOnPath(t, "bootc", script)
+}
+
+func TestApplyPlanHoldsRejectedDerivedAndBaseIdentity(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: "quay.io/fedora/fedora-bootc", Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	const badBase = "quay.io/fedora/fedora-bootc@sha256:badbase"
+	if err := manifest.SaveBase(dir, badBase); err != nil {
+		t.Fatal(err)
+	}
+	inputs, err := manifest.InputsDigest(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveHold(dir, manifest.HoldRecord{
+		DerivedDigest:  "sha256:badderived",
+		Base:           badBase,
+		ManifestDigest: inputs,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	bootcStatus(t, "", "sha256:good")
+
+	// Exact rejected derived digest is held.
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	plan, err := ApplyPlan(dir, m)
+	if err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+	if !plan.Held {
+		t.Errorf("expected Held=true for rejected derived digest, got %+v", plan)
+	}
+
+	// Same base + unchanged manifest inputs are held even if derived digest differs.
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:rebuiltdifferent\n")
+	plan, err = ApplyPlan(dir, m)
+	if err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+	if !plan.Held {
+		t.Errorf("expected Held=true for unchanged base+manifest, got %+v", plan)
+	}
+
+	// Moving base to a new digest and building a new derived image lifts the hold on apply.
+	if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:newbase"); err != nil {
+		t.Fatal(err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:newderived\n")
+	plan, err = ApplyPlan(dir, m)
+	if err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+	if plan.Held || plan.Noop || plan.ClearHold {
+		t.Errorf("expected switch that keeps the base-protecting hold, got %+v", plan)
+	}
+}
+
+func TestApplyPlanSwitchKeepsBaseHold(t *testing.T) {
+	dir := t.TempDir()
+	const baseName = "quay.io/fedora/fedora-bootc"
+	const goodBase = baseName + "@sha256:goodbase"
+	const badBase = baseName + "@sha256:badbase"
+	m := &manifest.Manifest{Base: baseName, Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, goodBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, badBase); err != nil {
+		t.Fatal(err)
+	}
+	bootcStatusFull(t, "", "sha256:baddrived", "sha256:goodderived", false, "")
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:baddrived\n")
+	if _, err := Rollback(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RebaseBase(dir, m, goodBase); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rebuild on the good base is not byte-identical to the booted digest.
+	bootcStatusFull(t, "", "sha256:goodderived", "sha256:baddrived", false, "")
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:rebuiltgood\n")
+	plan, err := ApplyPlan(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Held || plan.Noop || plan.ClearHold {
+		t.Fatalf("expected switch without ClearHold, got %+v", plan)
+	}
+
+	// The registry still serves the bad base: upgrade must refuse it.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:badbase\n")
+	if _, _, err := UpgradeBase(dir, m); err == nil {
+		t.Fatal("UpgradeBase re-pinned the rejected base after a switch")
+	}
+	if h, _ := manifest.LoadHold(dir); h == nil {
+		t.Fatal("hold was dropped while the registry still serves the rejected base")
+	}
+}
+
+func TestRollbackRefusesWhenHoldExistsAndNoneQueued(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: "quay.io/fedora/fedora-bootc", Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:badbase"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveHold(dir, manifest.HoldRecord{DerivedDigest: "sha256:baddrived"}); err != nil {
+		t.Fatal(err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:otherbuild\n")
+	bootcStatusFull(t, "", "sha256:goodderived", "sha256:baddrived", false, "")
+	if _, err := Rollback(dir, m); err == nil {
+		t.Fatal("Rollback ran bootc rollback despite an existing hold")
+	}
+}
+
+func TestApplyPlanHoldsWhenBootcRollbackQueued(t *testing.T) {
+	dir := t.TempDir()
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	bootcStatusFull(t, "sha256:good", "sha256:badderived", "", true, "")
+	plan, err := ApplyPlan(dir, &manifest.Manifest{})
+	if err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+	if !plan.Held {
+		t.Errorf("expected Held=true when rollbackQueued=true, got %+v", plan)
+	}
+}
+
+func TestApplyPlanFailsClosedOnMalformedHold(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(manifest.HoldPath(dir), []byte("{bad-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	bootcStatus(t, "", "sha256:good")
+
+	plan, err := ApplyPlan(dir, &manifest.Manifest{})
+	if err == nil {
+		t.Fatalf("ApplyPlan succeeded on malformed hold (%+v), want fail-closed error", plan)
+	}
+}
+
+func TestUpgradeBaseRespectsHoldAndFailsClosed(t *testing.T) {
+	const name = "quay.io/fedora/fedora-bootc"
+	const goodBase = name + "@sha256:good"
+	const badBase = name + "@sha256:bad"
+	const newerBase = name + "@sha256:newer"
+
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: name}
+	if err := manifest.SaveBase(dir, goodBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveHold(dir, manifest.HoldRecord{
+		DerivedDigest: "sha256:badderived",
+		Base:          badBase,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Registry still serves the held bad base: UpgradeBase must refuse to move onto it.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:bad\n")
+	if _, _, err := UpgradeBase(dir, m); err == nil {
+		t.Fatal("UpgradeBase moved onto held base, want error")
+	}
+	if got := manifest.LoadBase(dir); got != goodBase {
+		t.Errorf("base pin changed to %q, want %q", got, goodBase)
+	}
+
+	// Upstream publishes a newer base: UpgradeBase moves to it.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:newer\n")
+	old, updated, err := UpgradeBase(dir, m)
+	if err != nil {
+		t.Fatalf("UpgradeBase to newer base: %v", err)
+	}
+	if old != goodBase || updated != newerBase || manifest.LoadBase(dir) != newerBase {
+		t.Errorf("got (%q, %q), pin=%q, want (%q, %q)", old, updated, manifest.LoadBase(dir), goodBase, newerBase)
+	}
+
+	// Malformed hold fails closed without touching base.
+	if err := os.WriteFile(manifest.HoldPath(dir), []byte("corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := UpgradeBase(dir, m); err == nil {
+		t.Fatal("UpgradeBase succeeded on malformed hold, want error")
+	}
+}
+
+func TestRollbackRecordsHoldAndRestoresOnBootcFailure(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: "quay.io/fedora/fedora-bootc", Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:badbase"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bootc rollback failing must not leave a dangling hold record.
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	putOnPath(t, "bootc", "#!/bin/sh\nif [ \"$1\" = \"status\" ]; then\n  echo '{\"status\":{\"booted\":{\"image\":{\"image\":{\"image\":\"localhost/remora:latest\"},\"imageDigest\":\"sha256:badderived\"}},\"rollback\":{\"image\":{\"image\":{\"image\":\"localhost/remora:latest\"},\"imageDigest\":\"sha256:good\"}}}}'\n  exit 0\nfi\nexit 1\n")
+	if _, err := Rollback(dir, m); err == nil {
+		t.Fatal("Rollback succeeded when bootc rollback failed")
+	}
+	if hold, err := manifest.LoadHold(dir); err != nil || hold != nil {
+		t.Fatalf("hold after failed bootc rollback = (%+v, %v), want (nil, nil)", hold, err)
+	}
+
+	// Successful rollback writes hold and runs `bootc rollback`.
+	argsLog := filepath.Join(t.TempDir(), "bootc.log")
+	bootcStatusFull(t, "", "sha256:badderived", "sha256:good", false, argsLog)
+	res, err := Rollback(dir, m)
+	if err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if !res.ExecutedBootcRollback || res.Record.DerivedDigest != "sha256:badderived" {
+		t.Errorf("unexpected RollbackResult: %+v", res)
+	}
+	logBytes, err := os.ReadFile(argsLog)
+	if err != nil || !strings.Contains(string(logBytes), "\nrollback\n") {
+		t.Errorf("bootc rollback not invoked; log = %q, err = %v", string(logBytes), err)
+	}
+
+	// Repeating rollback when rollbackQueued=true does not toggle `bootc rollback` again.
+	argsLog2 := filepath.Join(t.TempDir(), "bootc2.log")
+	bootcStatusFull(t, "sha256:good", "sha256:badderived", "", true, argsLog2)
+	res2, err := Rollback(dir, m)
+	if err != nil {
+		t.Fatalf("Rollback with queued rollback: %v", err)
+	}
+	if res2.ExecutedBootcRollback {
+		t.Error("ExecutedBootcRollback = true when rollbackQueued was already true")
+	}
+	if logBytes2, _ := os.ReadFile(argsLog2); strings.Contains(string(logBytes2), "\nrollback\n") {
+		t.Errorf("bootc rollback called redundantly: %q", string(logBytes2))
+	}
+
+	// Already rebooted into good deployment with rejected local image in rollback slot:
+	// records hold without toggling bootc rollback back onto the bad image.
+	if _, err := manifest.ClearHold(dir); err != nil {
+		t.Fatal(err)
+	}
+	argsLog3 := filepath.Join(t.TempDir(), "bootc3.log")
+	bootcStatusFull(t, "", "sha256:good", "sha256:badderived", false, argsLog3)
+	res3, err := Rollback(dir, m)
+	if err != nil {
+		t.Fatalf("Rollback after reboot: %v", err)
+	}
+	if res3.ExecutedBootcRollback || res3.Record.DerivedDigest != "sha256:badderived" {
+		t.Errorf("unexpected post-reboot RollbackResult: %+v", res3)
+	}
+	if logBytes3, _ := os.ReadFile(argsLog3); strings.Contains(string(logBytes3), "\nrollback\n") {
+		t.Errorf("bootc rollback called after reboot (would revert to bad image): %q", string(logBytes3))
+	}
+}
+
+// Exercises the end-to-end state-machine lifecycle:
+// rollback -> scheduled rebuild -> restart (fresh manifest/hold reload) ->
+// rebase --previous -> scheduled upgrade blocked on bad base -> new upstream base clears hold.
+func TestRollbackSurvivesScheduledRebuildAndRestart(t *testing.T) {
+	dir := t.TempDir()
+	const baseName = "quay.io/fedora/fedora-bootc"
+	const goodBase = baseName + "@sha256:goodbase"
+	const badBase = baseName + "@sha256:badbase"
+	const fixedBase = baseName + "@sha256:fixedbase"
+
+	m := &manifest.Manifest{Base: baseName, Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, goodBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, badBase); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Booted into bad build; user rolls back.
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	bootcStatusFull(t, "", "sha256:badderived", "sha256:goodderived", false, "")
+	if _, err := Rollback(dir, m); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	// 2. Restart into good deployment; reload manifest from disk.
+	reloaded, err := manifest.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootcStatusFull(t, "", "sha256:goodderived", "sha256:badderived", false, "")
+
+	// 3. Scheduled rebuild runs (timer/uupd): upgrade sees badBase, apply must hold.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:badbase\n")
+	if _, _, err := UpgradeBase(dir, reloaded); err != nil {
+		t.Fatalf("UpgradeBase on unchanged badBase: %v", err)
+	}
+	plan, err := ApplyPlan(dir, reloaded)
+	if err != nil {
+		t.Fatalf("ApplyPlan after scheduled rebuild: %v", err)
+	}
+	if !plan.Held {
+		t.Fatalf("scheduled rebuild was not held: %+v", plan)
+	}
+
+	// 4. Operator pins back via `rebase --previous`; rebuild produces goodderived (noop),
+	// and hold stays so next timer `upgrade` cannot walk back onto badBase.
+	prev := manifest.LoadBasePrevious(dir)
+	if prev != goodBase {
+		t.Fatalf("base.previous = %q, want %q", prev, goodBase)
+	}
+	if _, err := RebaseBase(dir, reloaded, prev); err != nil {
+		t.Fatalf("RebaseBase(--previous): %v", err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:goodderived\n")
+	plan, err = ApplyPlan(dir, reloaded)
+	if err != nil {
+		t.Fatalf("ApplyPlan after rebase --previous: %v", err)
+	}
+	if !plan.Noop || plan.ClearHold {
+		t.Fatalf("expected Noop=true and ClearHold=false while protecting against badBase, got %+v", plan)
+	}
+	if _, _, err := UpgradeBase(dir, reloaded); err == nil {
+		t.Fatal("UpgradeBase walked back onto held badBase")
+	}
+
+	// 5. Upstream publishes fixedBase: upgrade moves pin, apply switches and clears hold.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:fixedbase\n")
+	if _, updated, err := UpgradeBase(dir, reloaded); err != nil || updated != fixedBase {
+		t.Fatalf("UpgradeBase to fixedBase: updated=%q, err=%v", updated, err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:fixedderived\n")
+	plan, err = ApplyPlan(dir, reloaded)
+	if err != nil {
+		t.Fatalf("ApplyPlan on fixed build: %v", err)
+	}
+	if plan.Held || plan.Noop || plan.ClearHold {
+		t.Fatalf("expected plain switch, got %+v", plan)
+	}
+	if h, _ := manifest.LoadHold(dir); h != nil {
+		t.Fatalf("UpgradeBase to a different base should lift the hold, still have %+v", h)
 	}
 }
 
@@ -800,7 +1181,7 @@ func TestUpgradeAndRebaseErrorsNameFailingPhase(t *testing.T) {
 func TestApplyPlanErrorNamesFailingPhase(t *testing.T) {
 	putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
 	putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
-	if _, _, err := ApplyPlan(&manifest.Manifest{}); err == nil || !strings.Contains(err.Error(), "inspecting bootc deployment") {
+	if _, err := ApplyPlan(t.TempDir(), &manifest.Manifest{}); err == nil || !strings.Contains(err.Error(), "inspecting bootc deployment") {
 		t.Fatalf("ApplyPlan err = %v, want inspecting bootc deployment phase", err)
 	}
 }
@@ -884,7 +1265,7 @@ func TestBuildplanFailuresEmitSlogErrorCategories(t *testing.T) {
 	t.Run("apply plan image missing and bootc error", func(t *testing.T) {
 		putOnPath(t, "podman", "#!/bin/sh\nexit 125\n")
 		buf := captureSlog(t)
-		_, _, _ = ApplyPlan(&manifest.Manifest{})
+		_, _ = ApplyPlan(t.TempDir(), &manifest.Manifest{})
 		if !strings.Contains(buf.String(), "phase=apply.plan") || !strings.Contains(buf.String(), "error_category=image_missing") {
 			t.Errorf("ApplyPlan missing image slog output = %q", buf.String())
 		}
@@ -892,7 +1273,7 @@ func TestBuildplanFailuresEmitSlogErrorCategories(t *testing.T) {
 		putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
 		putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
 		buf.Reset()
-		_, _, _ = ApplyPlan(&manifest.Manifest{})
+		_, _ = ApplyPlan(t.TempDir(), &manifest.Manifest{})
 		if !strings.Contains(buf.String(), "phase=apply.plan") || !strings.Contains(buf.String(), "error_category=bootc_error") {
 			t.Errorf("ApplyPlan bootc failure slog output = %q", buf.String())
 		}
