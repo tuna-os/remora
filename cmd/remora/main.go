@@ -194,7 +194,7 @@ func exePath() string {
 // reconcile materializes every generated artifact from the same loaded
 // manifest before a command starts a build or returns updated state.
 func reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool) error {
-	return buildplan.Reconcile(dir, m, wantLock, installUnits, "/", exePath(), func() error {
+	return buildplan.Reconcile(dir, m, wantLock, installUnits, "/", exePath(), factory.CheckExecutable, func() error {
 		return host.Systemctl("daemon-reload")
 	})
 }
