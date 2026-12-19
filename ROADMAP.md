@@ -52,22 +52,22 @@ the manifest accepts all six. The guarantees behind them are not equal (#56):
 | dnf | ✅ | ✅ `dnf5 manifest` (#34) | ✅ — CI `podman build` on `fedora-bootc` (#55) |
 | zypper | ✅ | ❌ | ❌ |
 | pacman | ✅ | ❌ | ❌ |
-| apt | ✅ | ❌ | ❌ |
+| apt | ✅ | ✅ `apt-get` (#158) | ✅ — CI `podman build` on `ghcr.io/tuna-os/flounder:base` (#158) |
 | portage | ✅ | ❌ | ❌ |
 | apk | ✅ | ❌ | ❌ |
 
 Without a resolver a rebuild's cache key is the **spec list**, not the resolved
 package set: `packages: [htop]` stays unchanged, so the layer is reused even
 after upstream publishes a newer `htop`. The no-op-rebuild guarantee and the
-freshness guarantee are the same knob turned opposite ways, and only dnf
-currently has the instrument that resolves the tension.
+freshness guarantee are the same knob turned opposite ways; dnf and apt
+currently have the instrument that resolves the tension.
 
 ### Priorities
 
 | Priority | Item | Tracking | Status |
 |----------|------|----------|--------|
 | P1 | Provider architecture decoupling & package-less base support (sysext/confext backends for Dakota/Tromsø) | #82, #111 | 🟡 Design merged in #82; scope lock open in #111; no backend code yet |
-| P1 | Second package-manager family carried to full support (resolver + build-verified). apt is the strategic pick — it is the other family the org ships infrastructure for (tuna-os/debian-copr) | *needs a tracker* — #56 closed as a duplicate on 2026-11-10 without naming a successor | ⬜ Not started — needs maintainer sequencing |
+| ~~P1~~ | ~~Second package-manager family carried to full support (resolver + build-verified). apt is the strategic pick — it is the other family the org ships infrastructure for (tuna-os/debian-copr)~~ — `apt-get` lockfile resolver and `build-apt` CI tier on `ghcr.io/tuna-os/flounder:base` | #158 | ✅ Done |
 | P2 | Full VM boot E2E test exercising `bootc switch` end to end | #53 | 🔴 Open — container build tier is live (#55); VM boot E2E still open |
 | ~~P0~~ | ~~A build tier in CI: one real `podman build` against a bootc base, plus a rebuild asserting the digest is stable~~ — `build` job in `.github/workflows/ci.yml` builds on `fedora-bootc` and asserts digest stability | #55 | ✅ Done |
 | ~~P0~~ | ~~`remora build` fails on dnf bases — rpmdb on overlayfs~~ — the generator copies the rpmdb up before install | #44, #98 | ✅ Done — v0.4.4 |
@@ -105,7 +105,7 @@ The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. T
 |------|-------|----------|--------|
 | Decoupled provider architecture & package-less base image support (sysext/confext backends) | tuna-os | #111 | ⬜ Scope lock open |
 | Implement Phase 1 provider decoupling & sysext output generation | tuna-os | #82; implementation *needs a tracker* | ⬜ Not started — #91 tracked only the roadmap entry |
-| Build-verified support for a second package-manager family (APT focus), resolver included | tuna-os | *needs a tracker* (#56 closed as a duplicate) | ⬜ Not started |
+| Build-verified support for a second package-manager family (APT focus), resolver included | tuna-os | #158 | ✅ Done — `apt-get` resolver + `build-apt` CI job on `flounder:base` |
 | Adoption: remora usage surfaces in an org adoption snapshot | tuna-os | #110 | ✅ Done — snapshot in [runbooks/adoption-snapshot.md](runbooks/adoption-snapshot.md) (public signals only; no in-tool telemetry) |
 | Release-cadence + versioning policy documented | tuna-os | #21 | ✅ Done — CONTRIBUTING "Releases" |
 

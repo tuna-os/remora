@@ -48,9 +48,9 @@ an old package set indefinitely and the Containerfile `COPY`s a file
 generation never vouched for.
 
 Resolution itself is **best-effort by contract**. `Resolver.Available` is
-expected to return false routinely — no podman, no `dnf5-plugin-manifest` in
-the base image — and callers must fall back to the plain install path rather
-than failing the build.
+expected to return false routinely — no podman, no `dnf5-plugin-manifest` or
+`apt-get` / dpkg status in the base image — and callers must fall back to the
+plain install path rather than failing the build.
 
 ## Checks
 
@@ -61,9 +61,12 @@ go build ./...
 
 `ci.yml` runs those checks plus `golangci-lint` and the three smoke blocks in
 `test`, runs a real `podman build --timestamp 0` and no-op rebuild check against
-`quay.io/fedora/fedora-bootc:latest` in `build`, and gates on a
-`required-checks` job with `if: always()` (`needs: [test, build]`), so a
-skipped or cancelled job reports failure rather than an absent check.
+`quay.io/fedora/fedora-bootc:latest` in `build`, runs the same against
+`ghcr.io/tuna-os/flounder:base` in `build-apt` (which also exercises the `apt`
+lockfile resolver and asserts the lockfile and rebuild digest are stable), and
+gates on a `required-checks` job with `if: always()`
+(`needs: [test, build, build-apt]`), so a skipped or cancelled job reports
+failure rather than an absent check.
 
 `golangci-lint` (configured by `.golangci.yml`, version pinned in `ci.yml`) is
 the one CI check `just check` does not cover — `just lint` is `go vet` alone.

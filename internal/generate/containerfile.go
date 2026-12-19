@@ -100,8 +100,27 @@ var pms = map[string]pm{
 			"--mount=type=cache,dst=/var/cache/apt",
 			"--mount=type=cache,dst=/var/lib/apt/lists",
 		},
+		// Ensure cache/log subdirs exist inside fresh cache mounts, and
+		// initialize an empty dpkg status only on minimal images whose /var was
+		// wiped without relocating dpkg.
+		preInstall: "mkdir -p /var/cache/apt/archives/partial /var/lib/apt/lists/partial /var/log/apt\n" +
+			"chown _apt /var/cache/apt/archives/partial /var/lib/apt/lists/partial 2>/dev/null || true\n" +
+			"if [ ! -e /var/lib/dpkg/status ]; then\n" +
+			"    mkdir -p /var/lib/dpkg/info /var/lib/dpkg/updates\n" +
+			"    touch /var/lib/dpkg/status\n" +
+			"fi\n",
 		install: func(pkgs []string) string {
 			return "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \\\n    " + strings.Join(pkgs, " \\\n    ")
+		},
+		installLock: func(path string) string {
+			return "lock_pkgs=\"$(sed -n 's/^[[:space:]]*- //p' " + path + ")\"\n" +
+				"if [ -n \"$lock_pkgs\" ]; then\n" +
+				"    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $lock_pkgs\n" +
+				"fi"
+		},
+		scrub: []string{
+			"/var/cache/debconf/*-old",
+			"/var/lib/dpkg/*-old",
 		},
 	},
 	"portage": {
@@ -285,10 +304,13 @@ func Containerfile(m *manifest.Manifest, base, pmName, lock string) (string, err
 }
 
 // writeRun emits one heredoc RUN layer with the given mounts and body.
+// Debian and Alpine use dash/ash as /bin/sh, which reject `set -o pipefail`,
+// so enable pipefail only when the container's shell supports it.
 func writeRun(b *strings.Builder, comment string, mounts []string, body func(*strings.Builder)) {
 	fmt.Fprintf(b, "# %s\n", comment)
 	fmt.Fprintf(b, "RUN %s <<'REMORA_EOF'\n", strings.Join(mounts, " \\\n    "))
-	b.WriteString("set -euo pipefail\n\n")
+	b.WriteString("set -eu\n")
+	b.WriteString("(set -o pipefail 2>/dev/null) && set -o pipefail || true\n\n")
 	body(b)
 	b.WriteString("REMORA_EOF\n\n")
 }
