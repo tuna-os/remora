@@ -1,6 +1,6 @@
 # remora Roadmap
 
-**Last updated**: 2026-12-13 | **Maintainer**: tuna-os (hanthor)
+**Last updated**: 2026-12-14 | **Maintainer**: tuna-os (hanthor)
 
 ---
 
@@ -66,7 +66,7 @@ currently have the instrument that resolves the tension.
 
 | Priority | Item | Tracking | Status |
 |----------|------|----------|--------|
-| P1 | Provider architecture decoupling & package-less base support (sysext/confext backends for Dakota/Tromsø) | #82, #111 | 🟡 Design merged in #82; scope lock open in #111; no backend code yet |
+| P1 | Provider architecture decoupling & package-less base support (sysext/confext backends for Dakota/Tromsø) | #82, #111 | 🟡 Phase 1 scope locked in #111: experimental sysext output backend only; confext and full provider decoupling deferred; no backend code yet |
 | ~~P1~~ | ~~Second package-manager family carried to full support (resolver + build-verified). apt is the strategic pick — it is the other family the org ships infrastructure for (tuna-os/debian-copr)~~ — `apt-get` lockfile resolver and `build-apt` CI tier on `ghcr.io/tuna-os/flounder:base` | #158 | ✅ Done |
 | P2 | Full VM boot E2E test exercising `bootc switch` end to end | #53 | 🔴 Open — container build tier is live (#55); VM boot E2E still open |
 | ~~P0~~ | ~~A build tier in CI: one real `podman build` against a bootc base, plus a rebuild asserting the digest is stable~~ — `build` job in `.github/workflows/ci.yml` builds on `fedora-bootc` and asserts digest stability | #55 | ✅ Done |
@@ -91,7 +91,7 @@ The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. T
 | Goal | Owner | Tracking | Status |
 |------|-------|----------|--------|
 | `remora build` works on a shipped TunaOS dnf image | hanthor | #44 | ✅ Done — fixed in #98 (v0.4.4) |
-| Decouple providers & implement sysext/confext backend for package-less bases | hanthor | #82, #111 | 🟡 Design merged (#82); scope lock open (#111) |
+| Decouple providers & implement sysext/confext backend for package-less bases | hanthor | #82, #111 | 🟡 Design merged (#82); Phase 1 scope locked in #111 (experimental sysext only) |
 | Add CI `podman build` matrix check | tuna-os | #55 | ✅ Done — `build` job on `fedora-bootc` |
 | Cut v0.4.0 / v0.4.2 releases with accumulated fixes | hanthor | #21 | ✅ Done |
 | Refresh the TunaOS image pin | hanthor | tunaOS#2083 | ✅ Done — v0.4.0 |
@@ -103,11 +103,50 @@ The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. T
 
 | Goal | Owner | Tracking | Status |
 |------|-------|----------|--------|
-| Decoupled provider architecture & package-less base image support (sysext/confext backends) | tuna-os | #111 | ⬜ Scope lock open |
-| Implement Phase 1 provider decoupling & sysext output generation | tuna-os | #82; implementation *needs a tracker* | ⬜ Not started — #91 tracked only the roadmap entry |
+| Decoupled provider architecture & package-less base image support (sysext/confext backends) | tuna-os | #111 | 🟡 Phase 1 scope locked: experimental sysext output backend only |
+| Implement Phase 1 sysext output backend behind an experimental flag | tuna-os | #111; implementation *needs a tracker* | ⬜ Not started — prerequisite `package_manager: none` first; #91 tracked only the roadmap entry |
 | Build-verified support for a second package-manager family (APT focus), resolver included | tuna-os | #158 | ✅ Done — `apt-get` resolver + `build-apt` CI job on `flounder:base` |
 | Adoption: remora usage surfaces in an org adoption snapshot | tuna-os | #110 | ✅ Done — snapshot in [runbooks/adoption-snapshot.md](runbooks/adoption-snapshot.md) (public signals only; no in-tool telemetry) |
 | Release-cadence + versioning policy documented | tuna-os | #21 | ✅ Done — CONTRIBUTING "Releases" |
+
+**Phase 1 scope lock (#111).** Approved by the maintainer decision on #111
+(the `hanthor` comment, `hive-decider`). The scope follows
+[proposal 0001](docs/proposals/0001-bases-without-a-package-manager.md), with
+one naming note: "Phase 1" here is the first delivery slice, i.e. proposal
+phases 1 and 2 together.
+
+- **Prerequisite — `package_manager: none`** (proposal phase 1, about a day:
+  two guard clauses, a validation message, a CI fixture). It unblocks the sysext
+  backend, so it lands first and is not deferred. It is the groundwork for the
+  Q4 deliverable, not a separate goal.
+- **Q4 deliverable — the sysext output backend** (proposal phase 2), behind an
+  experimental flag. The proposal's wording ("phases 2 and 3 are independent,
+  sysext first for Dakota") already puts sysext ahead of `oci_copy`; the
+  decision confirms it.
+- **Deferred, no quarter committed:** `systemd-confext` output, full provider
+  decoupling, `oci_copy` (proposal phase 3), `flatpaks:` and the bst bridge
+  (phases 4-5), and offering sysext on the dnf bases.
+
+Decisions recorded for the experimental flag:
+
+- **Selection is explicit.** A manifest `backend: image | sysext` key with
+  `image` as the default. No silent switching between rebuilds. Detection-based
+  selection is deferred.
+- **"Experimental"** means the key is documented as unstable, may change or be
+  removed without a deprecation cycle, and is off unless set.
+
+**Risk surface (Phase 1).**
+
+| Area | Risk | Mitigation |
+|------|------|------------|
+| Testing | No build runs in CI (#55); every check is a grep over generated text | Do not merge the backend on reasoning alone: build twice and assert an identical exported-tree hash, plus a boot test (overlay + one file). Unit tests pin the backend decision in `internal/buildplan` |
+| Host prerequisites | podman presence on Dakota/Tromsø, and whether an unsigned directory extension merges (`systemd.image_policy`), are unverified | Verify both before merge (proposal "What must be verified") |
+| Backwards compatibility | The no-op rebuild invariant must hold; existing manifests must generate byte-identical output | `backend` defaults to `image`; existing generate tests and the CI shape greps stay unchanged and must pass |
+| Migration | A sysext is outside `bootc status` and `bootc rollback`; switching backend on a host leaves the other's state behind | Documented as experimental; no automatic migration. Switching back is manual until a migration path is designed |
+| Known limits | Kernel modules are not in the UKI initrd; Dakota is x86-64-v3 | Documented, not solved |
+
+Open item: a tracker for the implementation still has to be filed by a
+maintainer; the row above stays "needs a tracker" until then.
 
 ### Next Quarter (2027 Q1)
 

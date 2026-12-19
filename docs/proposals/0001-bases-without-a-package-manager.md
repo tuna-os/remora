@@ -1,6 +1,8 @@
 # Proposal 0001 — remora on bases without a package manager
 
-**Status**: draft, for discussion
+**Status**: scope approved for Q4 (maintainer decision on #111): phase 1
+(`package_manager: none`) then phase 2 (sysext backend, experimental, explicit
+`backend: image | sysext`). Remaining phases are draft.
 **Targets**: [projectbluefin/dakota](https://github.com/projectbluefin/dakota),
 [tuna-os/tromso](https://github.com/tuna-os/tromso)
 **Touches**: `internal/host` (detection), `internal/generate` (Containerfile),
