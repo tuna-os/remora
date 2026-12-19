@@ -3,6 +3,7 @@ package factory
 import (
 	"bytes"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -347,6 +348,164 @@ func TestArmUupdHookReloadErrorPropagates(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, UupdDropinPath)); err != nil {
 		t.Errorf("hook not written before reload: %v", err)
+	}
+}
+
+func captureStderr(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	stderr := os.Stderr
+	t.Cleanup(func() { os.Stderr = stderr })
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	fnErr := fn()
+	os.Stderr = stderr
+	_ = w.Close()
+	out, readErr := io.ReadAll(r)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	return string(out), fnErr
+}
+
+func TestUpdateUnitsSkipsWithoutQuadlet(t *testing.T) {
+	for _, withTimer := range []bool{false, true} {
+		root := t.TempDir()
+		if withTimer {
+			timerPath := filepath.Join(root, TimerPath)
+			if err := os.MkdirAll(filepath.Dir(timerPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(timerPath, []byte("original-timer\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reloads := 0
+		warning, err := captureStderr(t, func() error {
+			return UpdateUnits(&manifest.Manifest{}, "/tmp/other", root, "/usr/bin/remora", func(string) error { return nil }, func() error {
+				reloads++
+				return nil
+			})
+		})
+		if err != nil {
+			t.Fatalf("withTimer=%v: %v", withTimer, err)
+		}
+		if reloads != 0 {
+			t.Errorf("withTimer=%v: reloads = %d, want 0", withTimer, reloads)
+		}
+		if warning != "" {
+			t.Errorf("withTimer=%v: unexpected warning %q", withTimer, warning)
+		}
+		if _, err := os.Stat(filepath.Join(root, QuadletPath)); !os.IsNotExist(err) {
+			t.Errorf("withTimer=%v: quadlet written without existing quadlet: %v", withTimer, err)
+		}
+		if withTimer {
+			if got := readFile(t, filepath.Join(root, TimerPath)); got != "original-timer\n" {
+				t.Errorf("timer modified when quadlet was absent: %q", got)
+			}
+		}
+	}
+}
+
+func TestUpdateUnitsMatchesOwnerAndProtectsOthers(t *testing.T) {
+	root := t.TempDir()
+	hostDir := "/srv/remora"
+	otherDir := "/tmp/other"
+	exe := "/usr/bin/remora"
+
+	reloads := 0
+	reload := func() error {
+		reloads++
+		return nil
+	}
+
+	host := &manifest.Manifest{Image: "localhost/remora:v1", Schedule: "daily"}
+	if err := InstallUnits(host, hostDir, root, exe, func(string) error { return nil }, reload); err != nil {
+		t.Fatal(err)
+	}
+	wantQuadlet := Quadlet(host, hostDir, exe)
+	wantTimer := Timer(host)
+
+	// Another --dir leaves both units byte-identical, skips reload, and warns.
+	other := &manifest.Manifest{Image: "localhost/remora:other", Schedule: "weekly"}
+	warning, err := captureStderr(t, func() error {
+		return UpdateUnits(other, otherDir, root, exe, func(string) error { return nil }, reload)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloads != 1 {
+		t.Errorf("reloads = %d, want 1", reloads)
+	}
+	if got := readFile(t, filepath.Join(root, QuadletPath)); got != wantQuadlet {
+		t.Errorf("quadlet changed:\n got %q\nwant %q", got, wantQuadlet)
+	}
+	if got := readFile(t, filepath.Join(root, TimerPath)); got != wantTimer {
+		t.Errorf("timer changed:\n got %q\nwant %q", got, wantTimer)
+	}
+	for _, want := range []string{"remora:", hostDir, "remora --dir " + otherDir + " init"} {
+		if !strings.Contains(warning, want) {
+			t.Errorf("warning %q missing %q", warning, want)
+		}
+	}
+
+	// Same state directory (even uncleaned with trailing slash) updates units.
+	hostUpdated := &manifest.Manifest{Image: "localhost/remora:v2", Schedule: "weekly"}
+	warning, err = captureStderr(t, func() error {
+		return UpdateUnits(hostUpdated, hostDir+"/", root, exe, func(string) error { return nil }, reload)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warning != "" {
+		t.Errorf("unexpected warning for matching dir: %q", warning)
+	}
+	if reloads != 2 {
+		t.Errorf("reloads = %d, want 2", reloads)
+	}
+	if got := readFile(t, filepath.Join(root, TimerPath)); got != Timer(hostUpdated) {
+		t.Errorf("timer not updated for matching dir:\n got %q\nwant %q", got, Timer(hostUpdated))
+	}
+}
+
+func TestUpdateUnitsIgnoresQuadletWithoutWorkingDirAndErrorsOnUnreadable(t *testing.T) {
+	root := t.TempDir()
+	quadletPath := filepath.Join(root, QuadletPath)
+	if err := os.MkdirAll(filepath.Dir(quadletPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const custom = "[Build]\nImageTag=localhost/custom:latest\n"
+	if err := os.WriteFile(quadletPath, []byte(custom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reloads := 0
+	warning, err := captureStderr(t, func() error {
+		return UpdateUnits(&manifest.Manifest{}, "/tmp/other", root, "/usr/bin/remora", func(string) error { return nil }, func() error {
+			reloads++
+			return nil
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloads != 0 || warning != "" {
+		t.Errorf("reloads=%d warning=%q, want 0 and empty", reloads, warning)
+	}
+	if got := readFile(t, quadletPath); got != custom {
+		t.Errorf("custom quadlet modified: %q", got)
+	}
+
+	// Unreadable quadlet (directory in place of file) returns an error.
+	badRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(badRoot, QuadletPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateUnits(&manifest.Manifest{}, "/tmp/other", badRoot, "/usr/bin/remora", func(string) error { return nil }, func() error {
+		return nil
+	}); err == nil {
+		t.Fatal("expected error when quadlet path is a directory")
 	}
 }
 
@@ -714,7 +873,7 @@ func TestUpdateUnitsSkipsCheckWhenUninstalledAndRefusesWhenInstalled(t *testing.
 	if err := os.MkdirAll(filepath.Dir(quadletPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(quadletPath, []byte("existing-quadlet\n"), 0o644); err != nil {
+	if err := os.WriteFile(quadletPath, []byte("existing-quadlet\nSetWorkingDirectory=/tmp/work\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	err := UpdateUnits(&manifest.Manifest{}, "/tmp/work", installedRoot, "/home/alice/remora", deny, func() error {
@@ -727,7 +886,7 @@ func TestUpdateUnitsSkipsCheckWhenUninstalledAndRefusesWhenInstalled(t *testing.
 	if reloaded {
 		t.Error("reload called when UpdateUnits refused untrusted executable")
 	}
-	if got := readFile(t, quadletPath); got != "existing-quadlet\n" {
+	if got := readFile(t, quadletPath); got != "existing-quadlet\nSetWorkingDirectory=/tmp/work\n" {
 		t.Errorf("quadlet modified on refusal: got %q", got)
 	}
 }

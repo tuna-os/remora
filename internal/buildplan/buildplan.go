@@ -234,7 +234,8 @@ func ResolvePM(m *manifest.Manifest, base string) (string, error) {
 
 // Reconcile resolves the build inputs and rewrites the complete generated
 // state: build context, quadlet, and timer. installUnits creates runtime units
-// during initialization; later reconciliations update installed units. The
+// during initialization; later reconciliations update installed units that
+// build from dir, and leave the units of another state directory alone. The
 // default state directory always restores missing units on a managed host.
 // checkExe validates the executable path recorded in the quadlet before any
 // unit is written (nil uses factory.CheckExecutable).

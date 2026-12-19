@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -369,31 +370,50 @@ func fileInfoOwnerAndMode(path string, statFn func(string) (os.FileInfo, error))
 	return st.Uid, info.Mode(), nil
 }
 
-// UpdateUnits reconciles units only when remora runtime units are already
-// installed. This keeps generate usable with an isolated --dir while ensuring
-// an initialized host's units continue to follow its manifest.
+// UpdateUnits reconciles the installed runtime units only when they already
+// build from dir. A command given another --dir works on a different build
+// context: rewriting the units for it would point the host's scheduled root
+// build at that directory, which nobody asked for and which need not be
+// root-owned or outlive the command. Such a command gets a warning and the
+// units stay as they are. `remora init` is what adopts a state directory;
+// after that, the units keep following that directory's manifest.
 func UpdateUnits(m *manifest.Manifest, dir, root, exe string, checkExe func(string) error, reload func() error) error {
-	installed, err := unitsInstalled(root)
+	owner, err := unitsStateDir(root)
 	if err != nil {
 		logFailure("units.reconcile", "systemd_error", err, "root", root)
 		return fmt.Errorf("checking systemd units: %w", err)
 	}
-	if !installed {
+	if owner == "" {
 		slog.Debug("skipped unit reconciliation (not installed)", "phase", "units.reconcile", "root", root)
+		return nil
+	}
+	if owner != filepath.Clean(dir) {
+		fmt.Fprintf(os.Stderr, "remora: the installed build units belong to %s and were left unchanged; "+
+			"`remora --dir %s init` moves them to %s\n", owner, dir, dir)
 		return nil
 	}
 	return InstallUnits(m, dir, root, exe, checkExe, reload)
 }
 
-func unitsInstalled(root string) (bool, error) {
-	for _, path := range []string{QuadletPath, TimerPath} {
-		if _, err := os.Stat(filepath.Join(root, path)); err == nil {
-			return true, nil
-		} else if !os.IsNotExist(err) {
-			return false, err
+// unitsStateDir returns the state directory the installed quadlet builds
+// from, or "" when no quadlet is installed or it names none. The quadlet is
+// the only record of which directory the units were installed for.
+func unitsStateDir(root string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(root, QuadletPath))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if wd, ok := strings.CutPrefix(line, "SetWorkingDirectory="); ok {
+			if wd = strings.TrimSpace(wd); wd != "" {
+				return filepath.Clean(wd), nil
+			}
 		}
 	}
-	return false, nil
+	return "", nil
 }
 
 // InstallUnits reconciles the quadlet and timer under root (root == "/" for
