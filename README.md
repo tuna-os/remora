@@ -178,6 +178,11 @@ Design and decisions: [proposal 0002](docs/proposals/0002-nix-packages.md).
   it resolves the head of `nix.branch` (default `nixos-unstable`) with
   `git ls-remote` and rewrites `nix.nixpkgs` in `remora.yaml`. Rewriting the
   manifest does not preserve comments.
+- Extra flakes go under `nix.inputs`: a map of name to `{url, branch}`, where
+  `url` is `github:owner/repo/<40-hex rev>` (`nixpkgs` is a reserved name).
+  List their packages as `<input>#<attrpath>`; a bare path still means
+  nixpkgs. `remora upgrade` re-pins each input that sets `branch`, and leaves
+  the others alone.
 - `remora install --nix ripgrep helix` and `remora remove --nix ripgrep` edit
   `nix.packages` (attribute paths, validated) and rebuild, honouring
   `--no-build`. `install --nix` needs an existing `nix:` section with a pinned
