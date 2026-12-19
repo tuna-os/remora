@@ -20,3 +20,6 @@ test:
 
 build:
     go build ./...
+
+e2e:
+    bash tests/e2e/run.sh

@@ -15,6 +15,9 @@ workflows:
         - 'extractions/setup-just@v4.0.0'
         - 'golangci/golangci-lint-action@v9.3.0'
     '.github/workflows/drop-bot-review-requests.yml': []
+    '.github/workflows/e2e.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-go@v7.1.0'
     '.github/workflows/nix-build.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.1.0'
