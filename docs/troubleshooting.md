@@ -137,18 +137,17 @@ instead of `localhost/remora:latest`.
 Useful debugging variations:
 
 ```bash
-# Uncollapsed, plain-text progress output (best for finding hangs or script errors)
+# Capture the full output to a file while watching it (best for finding hangs
+# or script errors). Podman prints plain step output when stdout is not a TTY.
 sudo podman build \
-  --progress=plain \
   --pull=newer \
   --timestamp 0 \
   --tag localhost/remora:latest \
-  /etc/remora
+  /etc/remora 2>&1 | tee /tmp/remora-build.log
 
 # Bypass podman layer cache when testing stale cache or mirror issues
 sudo podman build \
   --no-cache \
-  --progress=plain \
   --pull=newer \
   --timestamp 0 \
   --tag localhost/remora:latest \
@@ -156,7 +155,6 @@ sudo podman build \
 
 # Include podman debug logging (registry pulls, mounts, storage)
 sudo podman --log-level=debug build \
-  --progress=plain \
   --pull=newer \
   --timestamp 0 \
   --tag localhost/remora:latest \
@@ -196,11 +194,11 @@ sudo remora apply
    base_name=$(sed 's/@sha256:.*//' /etc/remora/base)
    sudo skopeo inspect --format '{{.Digest}}' "docker://${base_name}"
    ```
-3. Stop the hung service and reproduce manually with `--progress=plain` to see
-   the exact command that stalls:
+3. Stop the hung service and reproduce manually, teeing the output to a log, to
+   see the exact command that stalls:
    ```bash
    sudo systemctl stop remora-build.service
-   sudo podman build --progress=plain --pull=newer --timestamp 0 --tag localhost/remora:latest /etc/remora
+   sudo podman build --pull=newer --timestamp 0 --tag localhost/remora:latest /etc/remora 2>&1 | tee /tmp/remora-build.log
    ```
 4. Audit `/etc/remora/remora.yaml` (`extra_run:`) and
    `/etc/remora/build_files/*.sh` to ensure every command runs non-interactively
