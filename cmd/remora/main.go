@@ -30,6 +30,7 @@ Commands:
   init                 Set up /etc/remora, the build quadlet, and the timer
   install PKG...       Add packages to the manifest and rebuild
   remove PKG...        Remove packages from the manifest and rebuild
+                       (--nix: Nix attribute paths in the nix: section)
   list                 Show layered packages
   build                Rebuild the image now (and rebase via bootc switch)
   apply                Rebase to the built image if its digest changed
@@ -46,6 +47,7 @@ Commands:
 Flags:
   --dir DIR            State directory (default /etc/remora)
   --no-build           With install/remove/upgrade/rebase: update state only
+  --nix                With install/remove: edit nix.packages instead of packages
   --remove             With shims: uninstall the shims
   --apply              With apply/build: reboot immediately after switching
   --soft-reboot MODE   With apply/build: soft reboot, MODE is auto or required
@@ -74,6 +76,7 @@ func run(args []string) error {
 	dir := manifest.DefaultDir
 	noBuild := false
 	removeFlag := false
+	nixFlag := false
 	applyFlag := false
 	softReboot := ""
 	var rest []string
@@ -89,6 +92,8 @@ func run(args []string) error {
 			noBuild = true
 		case "--remove":
 			removeFlag = true
+		case "--nix":
+			nixFlag = true
 		case "--apply":
 			applyFlag = true
 		case "--soft-reboot":
@@ -112,14 +117,17 @@ func run(args []string) error {
 		return nil
 	}
 	cmd, cmdArgs := rest[0], rest[1:]
+	if nixFlag && cmd != "install" && cmd != "remove" {
+		return fmt.Errorf("--nix only applies to install and remove")
+	}
 
 	switch cmd {
 	case "init":
 		return cmdInit(dir)
 	case "install":
-		return cmdModify(dir, cmdArgs, nil, noBuild)
+		return cmdModify(dir, cmdArgs, nil, noBuild, nixFlag)
 	case "remove":
-		return cmdModify(dir, nil, cmdArgs, noBuild)
+		return cmdModify(dir, nil, cmdArgs, noBuild, nixFlag)
 	case "list":
 		return cmdList(dir)
 	case "build":
@@ -197,7 +205,7 @@ Next steps:
 	return nil
 }
 
-func cmdModify(dir string, add, remove []string, noBuild bool) error {
+func cmdModify(dir string, add, remove []string, noBuild, nix bool) error {
 	m, err := manifest.Load(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -208,11 +216,30 @@ func cmdModify(dir string, add, remove []string, noBuild bool) error {
 	if len(add) == 0 && len(remove) == 0 {
 		return fmt.Errorf("no packages given")
 	}
-	if added := m.AddPackages(add); len(added) > 0 {
-		fmt.Println("added:", strings.Join(added, " "))
-	}
-	if removed := m.RemovePackages(remove); len(removed) > 0 {
-		fmt.Println("removed:", strings.Join(removed, " "))
+	if nix {
+		if len(add) > 0 {
+			added, err := m.AddNixPackages(add)
+			if err != nil {
+				return err
+			}
+			if len(added) > 0 {
+				fmt.Println("added (nix):", strings.Join(added, " "))
+			}
+		}
+		hadNix := m.Nix != nil
+		if removed := m.RemoveNixPackages(remove); len(removed) > 0 {
+			fmt.Println("removed (nix):", strings.Join(removed, " "))
+		}
+		if hadNix && m.Nix == nil {
+			fmt.Println("no nix packages left: the nix: section was removed and the Nix layer goes away")
+		}
+	} else {
+		if added := m.AddPackages(add); len(added) > 0 {
+			fmt.Println("added:", strings.Join(added, " "))
+		}
+		if removed := m.RemovePackages(remove); len(removed) > 0 {
+			fmt.Println("removed:", strings.Join(removed, " "))
+		}
 	}
 	if err := m.Save(dir); err != nil {
 		return err

@@ -176,6 +176,11 @@ puts its `bin` on `PATH`.
   it resolves the head of `nix.branch` (default `nixos-unstable`) with
   `git ls-remote` and rewrites `nix.nixpkgs` in `remora.yaml`. Rewriting the
   manifest does not preserve comments.
+- `remora install --nix ripgrep helix` and `remora remove --nix ripgrep` edit
+  `nix.packages` (attribute paths, validated) and rebuild, honouring
+  `--no-build`. `install --nix` needs an existing `nix:` section with a pinned
+  `nixpkgs`; it never creates one. Removing the last package drops the whole
+  `nix:` section, and with it the Nix layer.
 - Editing `packages:` does not rebuild the Nix closure, and editing `nix:`
   does not rebuild the package layer.
 - The Containerfile gains one more `<<'REMORA_EOF'` heredoc (in the Nix
