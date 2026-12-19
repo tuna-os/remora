@@ -110,3 +110,13 @@ Touch points:
 - Runtime GC. Paths leave the image when a rebuild drops them.
 - `nix profile install` on the running host. The manifest is the interface.
 - Non-`github:` flake refs.
+
+## Verification
+
+Two checks cover the Nix layer. The `test` job in `ci.yml` generates a
+Containerfile for a Nix fixture and asserts its shape (the `nix-build` stage,
+the `COPY --from=nix-build`, the profile path, four heredocs). The
+`nix-build.yml` workflow (not a required check) runs a real `podman build` on
+a Fedora bootc base, then `bootc container lint`, the profile's `hello`, and
+`bash -lc hello` for PATH integration. SELinux labelling of `/nix` on a booted
+host is not covered by CI.
