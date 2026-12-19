@@ -34,13 +34,14 @@ jobs:
       - name: Build remora
         run: go build -o remora ./cmd/remora
       - name: Generate the Containerfile for a Nix fixture
+        id: fixture
         run: |
           D="$RUNNER_TEMP/fixture"
           mkdir -p "$D"
           REV=$(git ls-remote https://github.com/NixOS/nixpkgs refs/heads/nixos-unstable | cut -f1)
           printf '%s' "$REV" | grep -Eq '^[0-9a-f]{40}$'
           cat > "$D/remora.yaml" <<YAML
-          base: quay.io/fedora/fedora-bootc:latest
+          base: quay.io/fedora/fedora-bootc
           package_manager: dnf
           packages: []
           nix:
@@ -53,8 +54,10 @@ jobs:
           echo "quay.io/fedora/fedora-bootc@$DIGEST" > "$D/base"
           ./remora upgrade --no-build --dir "$D" || echo "upgrade needs a bootc host; keeping the resolved rev"
           ./remora generate --dir "$D"
-          echo "FIXTURE=$D" >> "$GITHUB_ENV"
+          echo "fixture=$D" >> "$GITHUB_OUTPUT"
       - name: Build the image
+        env:
+          FIXTURE: ${{ steps.fixture.outputs.fixture }}
         run: sudo podman build -t remora-nix-test -f "$FIXTURE/Containerfile" "$FIXTURE"
       - name: Lint with bootc
         run: sudo podman run --rm remora-nix-test bootc container lint
