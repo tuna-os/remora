@@ -73,6 +73,22 @@ golangci-lint run
   go test ./... -count=1
   ```
 
+## Diagnostic Logging Contract
+
+`remora` emits structured diagnostic records via stdlib `log/slog` (`slog.NewTextHandler` on `stderr`) with no external telemetry exporter or separate logger abstraction package.
+
+- **Toggle**: Off by default (`slog.LevelWarn`) so normal `stderr` output stays clean for existing scripts. Enable `slog.LevelDebug` diagnostics with either `--verbose` or `REMORA_DIAGNOSTICS=1` (also accepts `true`, `yes`, or `on`, case-insensitive). The environment variable allows enabling diagnostics for systemd-driven `remora-build.service` runs via a unit drop-in (`Environment=REMORA_DIAGNOSTICS=1`).
+- **Error wrapping**: Package boundaries wrap errors with `fmt.Errorf("<phase>: %w", err)` so returned errors name the failing phase while preserving sentinel errors (such as `os.ErrNotExist`).
+- **Common record fields**:
+  - `phase`: Operation phase identifier:
+    - Manifest & base pins: `manifest.load`, `manifest.save`, `base.pin`
+    - Build planning: `base.resolve`, `base.upgrade`, `base.rebase`, `apply.plan`, `pm.resolve`, `lock.resolve`, `reconcile`
+    - Factory & systemd: `context.generate`, `units.reconcile`, `uupd.arm`, `triggers.enable`, `triggers.disable`, `systemd`
+    - Host, lockfile, registry, bootc, CLI: `pm.detect`, `pm.probe`, `lock.probe`, `registry.inspect`, `registry.local`, `bootc.switch`, `build.start`, `shims.install`, `shims.remove`
+  - `duration_ms`: Elapsed operation duration in milliseconds for timed operations.
+  - `error_category`: Bounded failure category emitted on failure records (`manifest_read_error`, `manifest_parse_error`, `manifest_validation_error`, `manifest_encode_error`, `manifest_write_error`, `state_write_error`, `base_resolve_error`, `registry_error`, `image_missing`, `pm_detect_error`, `lock_resolve_error`, `context_generate_error`, `systemd_error`, `bootc_error`, `shim_error`).
+  - `err`: Underlying error value on failure records.
+
 ## Pull Request Guidelines
 
 1. **Signed Commits**: All commits must include a Developer Certificate of Origin (DCO) sign-off:

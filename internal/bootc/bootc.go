@@ -99,7 +99,13 @@ func BootcSwitch(ref string, apply bool, softReboot string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		slog.Debug("bootc switch failed", "phase", "bootc.switch", "ref", ref, "duration_ms", time.Since(start).Milliseconds(), "err", err)
+		slog.Debug("bootc switch failed",
+			"phase", "bootc.switch",
+			"ref", ref,
+			"error_category", "bootc_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
 		return fmt.Errorf("bootc switch to %s: %w", ref, err)
 	}
 	slog.Debug("completed bootc switch", "phase", "bootc.switch", "ref", ref, "duration_ms", time.Since(start).Milliseconds())

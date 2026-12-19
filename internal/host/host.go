@@ -14,7 +14,23 @@ import (
 // DetectPM picks the package manager for the running system. The booted
 // image is the base image, so inspecting the host is inspecting the base.
 func DetectPM() (string, error) {
-	return detectPM(osReleaseID(), binaryExists)
+	start := time.Now()
+	pm, err := detectPM(osReleaseID(), binaryExists)
+	if err != nil {
+		slog.Debug("host package manager detection failed",
+			"phase", "pm.detect",
+			"error_category", "pm_detect_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
+		return "", err
+	}
+	slog.Debug("detected host package manager",
+		"phase", "pm.detect",
+		"pm", pm,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return pm, nil
 }
 
 // detectPM prefers an actual package-manager binary over os-release
@@ -93,6 +109,7 @@ func Systemctl(args ...string) error {
 		slog.Debug("systemctl failed",
 			"phase", "systemd",
 			"args", strings.Join(args, " "),
+			"error_category", "systemd_error",
 			"duration_ms", time.Since(start).Milliseconds(),
 			"err", err,
 		)
@@ -131,6 +148,7 @@ func DetectPMInImage(image string) (string, error) {
 		slog.Debug("image package manager probe failed",
 			"phase", "pm.probe",
 			"image", image,
+			"error_category", "pm_detect_error",
 			"duration_ms", time.Since(start).Milliseconds(),
 			"err", err,
 		)
@@ -141,6 +159,7 @@ func DetectPMInImage(image string) (string, error) {
 		slog.Debug("image package manager probe unrecognized",
 			"phase", "pm.probe",
 			"image", image,
+			"error_category", "pm_detect_error",
 			"duration_ms", time.Since(start).Milliseconds(),
 			"err", err,
 		)

@@ -21,6 +21,17 @@ import (
 	"github.com/tuna-os/remora/internal/resolve"
 )
 
+func logPhaseError(phase, category string, start time.Time, err error, attrs ...any) {
+	args := []any{
+		"phase", phase,
+		"error_category", category,
+		"duration_ms", time.Since(start).Milliseconds(),
+		"err", err,
+	}
+	args = append(args, attrs...)
+	slog.Debug("buildplan phase failed", args...)
+}
+
 // ResolveBase returns the digest-pinned base that remora should build from.
 func ResolveBase(dir string, m *manifest.Manifest) (string, error) {
 	start := time.Now()
@@ -40,12 +51,14 @@ func ResolveBase(dir string, m *manifest.Manifest) (string, error) {
 	if want == "" {
 		ref, digest, err := bootc.BootedImageDigest()
 		if err != nil {
+			logPhaseError("base.resolve", "base_resolve_error", start, err)
 			return "", fmt.Errorf("resolving booted base image: %w", err)
 		}
 		if digest != "" {
 			ref += "@" + digest
 		}
 		if err := manifest.SaveBase(dir, ref); err != nil {
+			logPhaseError("base.resolve", "state_write_error", start, err)
 			return "", err
 		}
 		slog.Debug("resolved base image",
@@ -62,12 +75,14 @@ func ResolveBase(dir string, m *manifest.Manifest) (string, error) {
 		slog.Debug("base pinning failed; falling back to unpinned ref",
 			"phase", "base.resolve",
 			"base", want,
+			"error_category", "registry_error",
 			"duration_ms", time.Since(start).Milliseconds(),
 			"err", err,
 		)
 		return want, nil
 	}
 	if err := manifest.SaveBase(dir, pinned); err != nil {
+		logPhaseError("base.resolve", "state_write_error", start, err)
 		return "", err
 	}
 	slog.Debug("resolved base image",
@@ -87,16 +102,19 @@ func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err err
 	start := time.Now()
 	old, err = ResolveBase(dir, m)
 	if err != nil {
+		logPhaseError("base.upgrade", "base_resolve_error", start, err)
 		return "", "", fmt.Errorf("resolving current base: %w", err)
 	}
 	name, _, _ := registry.SplitDigest(old)
 	digest, err := registry.LatestDigest(name)
 	if err != nil {
+		logPhaseError("base.upgrade", "registry_error", start, err, "image", name)
 		return "", "", fmt.Errorf("checking latest base digest: %w", err)
 	}
 	updated = name + "@" + digest
 	if updated != old {
 		if err := manifest.SaveBase(dir, updated); err != nil {
+			logPhaseError("base.upgrade", "state_write_error", start, err)
 			return "", "", fmt.Errorf("updating base pin: %w", err)
 		}
 	}
@@ -118,13 +136,16 @@ func RebaseBase(dir string, m *manifest.Manifest, imageRef string) (string, erro
 	start := time.Now()
 	pinned, err := registry.PinBase(imageRef)
 	if err != nil {
+		logPhaseError("base.rebase", "registry_error", start, err, "image", imageRef)
 		return "", fmt.Errorf("pinning rebase target %s: %w", imageRef, err)
 	}
 	m.Base, _, _ = registry.SplitDigest(pinned)
 	if err := m.Save(dir); err != nil {
+		logPhaseError("base.rebase", "manifest_write_error", start, err)
 		return "", fmt.Errorf("saving manifest for rebase: %w", err)
 	}
 	if err := manifest.SaveBase(dir, pinned); err != nil {
+		logPhaseError("base.rebase", "state_write_error", start, err)
 		return "", fmt.Errorf("saving base pin for rebase: %w", err)
 	}
 	slog.Debug("rebased base image",
@@ -147,13 +168,17 @@ func ApplyPlan(m *manifest.Manifest) (ref string, noop bool, err error) {
 	tag := m.ImageTag()
 	digest, err := registry.LocalDigest(tag)
 	if err != nil {
+		logPhaseError("apply.plan", "registry_error", start, err, "tag", tag)
 		return "", false, fmt.Errorf("checking local image %s: %w", tag, err)
 	}
 	if digest == "" {
-		return "", false, fmt.Errorf("no local image %s — run `remora build` first", tag)
+		err = fmt.Errorf("no local image %s — run `remora build` first", tag)
+		logPhaseError("apply.plan", "image_missing", start, err, "tag", tag)
+		return "", false, err
 	}
 	current, err := bootc.StagedOrBootedDigest()
 	if err != nil {
+		logPhaseError("apply.plan", "bootc_error", start, err, "tag", tag)
 		return "", false, fmt.Errorf("inspecting bootc deployment: %w", err)
 	}
 	noop = current != "" && current == digest
@@ -181,6 +206,7 @@ func ResolvePM(m *manifest.Manifest, base string) (string, error) {
 	if m.Base == "" {
 		pm, err := host.DetectPM()
 		if err != nil {
+			logPhaseError("pm.resolve", "pm_detect_error", start, err, "source", "host")
 			return "", fmt.Errorf("detecting host package manager: %w", err)
 		}
 		slog.Debug("resolved package manager",
@@ -193,6 +219,7 @@ func ResolvePM(m *manifest.Manifest, base string) (string, error) {
 	}
 	pm, err := host.DetectPMInImage(base)
 	if err != nil {
+		logPhaseError("pm.resolve", "pm_detect_error", start, err, "source", "image")
 		return "", fmt.Errorf("%w; set package_manager in remora.yaml", err)
 	}
 	slog.Debug("resolved package manager",
@@ -212,10 +239,12 @@ func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, ro
 	start := time.Now()
 	base, err := ResolveBase(dir, m)
 	if err != nil {
+		logPhaseError("reconcile", "base_resolve_error", start, err, "dir", dir)
 		return fmt.Errorf("resolving base image: %w", err)
 	}
 	pm, err := ResolvePM(m, base)
 	if err != nil {
+		logPhaseError("reconcile", "pm_detect_error", start, err, "dir", dir)
 		return fmt.Errorf("detecting package manager: %w", err)
 	}
 	lock := ""
@@ -225,6 +254,7 @@ func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, ro
 		fmt.Fprintf(os.Stderr, "remora: could not remove a stale %s: %v\n", resolve.LockFile, err)
 	}
 	if err := factory.WriteContext(dir, m, base, pm, lock); err != nil {
+		logPhaseError("reconcile", "context_generate_error", start, err, "dir", dir, "pm", pm)
 		return fmt.Errorf("generating build context: %w", err)
 	}
 	how := "spec list"
@@ -239,6 +269,7 @@ func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, ro
 		err = factory.UpdateUnits(m, dir, root, exe, reload)
 	}
 	if err != nil {
+		logPhaseError("reconcile", "systemd_error", start, err, "dir", dir, "pm", pm)
 		return fmt.Errorf("reconciling systemd units: %w", err)
 	}
 	slog.Debug("reconciled build state",
@@ -254,34 +285,41 @@ func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, ro
 // ResolveLock creates a fresh lockfile or clears stale lock state on fallback.
 func ResolveLock(dir string, m *manifest.Manifest, base, pm string) string {
 	start := time.Now()
-	fallback := func(status, format string, args ...any) string {
+	fallback := func(status, category string, err error, format string, args ...any) string {
 		if format != "" {
 			fmt.Fprintf(os.Stderr, "remora: "+format+"\n", args...)
 		}
-		if err := resolve.Clear(dir); err != nil {
-			fmt.Fprintf(os.Stderr, "remora: could not remove a stale %s: %v\n", resolve.LockFile, err)
+		if clearErr := resolve.Clear(dir); clearErr != nil {
+			fmt.Fprintf(os.Stderr, "remora: could not remove a stale %s: %v\n", resolve.LockFile, clearErr)
 		}
-		slog.Debug("skipped lockfile resolution",
+		attrs := []any{
 			"phase", "lock.resolve",
 			"pm", pm,
 			"status", status,
 			"duration_ms", time.Since(start).Milliseconds(),
-		)
+		}
+		if category != "" {
+			attrs = append(attrs, "error_category", category)
+		}
+		if err != nil {
+			attrs = append(attrs, "err", err)
+		}
+		slog.Debug("skipped lockfile resolution", attrs...)
 		return ""
 	}
 
 	if len(m.Packages) == 0 || (m.Lockfile != nil && !*m.Lockfile) {
-		return fallback("disabled", "")
+		return fallback("disabled", "", nil, "")
 	}
 	r, ok := resolve.For(pm)
 	if !ok {
-		return fallback("unsupported", "")
+		return fallback("unsupported", "", nil, "")
 	}
 	if !r.Available(base) {
-		return fallback("unavailable", "%s is unavailable in %s; installing from the package list instead", r.Name(), base)
+		return fallback("unavailable", "", nil, "%s is unavailable in %s; installing from the package list instead", r.Name(), base)
 	}
 	if err := r.Resolve(base, dir, m.Packages); err != nil {
-		return fallback("error", "%s failed (%v); installing from the package list instead", r.Name(), err)
+		return fallback("error", "lock_resolve_error", err, "%s failed (%v); installing from the package list instead", r.Name(), err)
 	}
 	slog.Debug("resolved lockfile",
 		"phase", "lock.resolve",

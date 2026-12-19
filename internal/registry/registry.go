@@ -43,6 +43,7 @@ func LatestDigest(ref string) (string, error) {
 		slog.Debug("remote digest inspection failed",
 			"phase", "registry.inspect",
 			"image", name,
+			"error_category", "registry_error",
 			"duration_ms", time.Since(start).Milliseconds(),
 			"err", err,
 		)
@@ -53,6 +54,7 @@ func LatestDigest(ref string) (string, error) {
 		slog.Debug("remote digest inspection returned empty",
 			"phase", "registry.inspect",
 			"image", name,
+			"error_category", "registry_error",
 			"duration_ms", time.Since(start).Milliseconds(),
 		)
 		return "", fmt.Errorf("skopeo returned an empty digest for %s", name)

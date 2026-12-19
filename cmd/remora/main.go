@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/tuna-os/remora/internal/bootc"
 	"github.com/tuna-os/remora/internal/buildplan"
@@ -51,7 +52,7 @@ Flags:
   --remove             With shims: uninstall the shims
   --apply              With apply/build: reboot immediately after switching
   --soft-reboot MODE   With apply/build: soft reboot, MODE is auto or required
-  --verbose            Emit structured diagnostic logs to stderr
+  --verbose            Emit structured diagnostic logs to stderr (or REMORA_DIAGNOSTICS=1)
 
 The base image remora builds FROM is pinned to a digest in /etc/remora/base,
 so rebuilds are reproducible; 'remora upgrade' is what moves the pin.
@@ -73,9 +74,18 @@ func main() {
 	}
 }
 
+func diagnosticsEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("REMORA_DIAGNOSTICS"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 func configureLogging(verbose bool) {
 	level := slog.LevelWarn
-	if verbose {
+	if verbose || diagnosticsEnabled() {
 		level = slog.LevelDebug
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
@@ -272,23 +282,52 @@ func cmdBuild(dir string, build bool) error {
 }
 
 func startBuild() error {
+	start := time.Now()
 	fmt.Println("starting", factory.ServiceName, "(follow with: journalctl -fu "+factory.ServiceName+")")
 	slog.Debug("starting build service", "phase", "build.start", "service", factory.ServiceName)
 	if err := host.Systemctl("start", factory.ServiceName); err != nil {
+		slog.Debug("failed to start build service",
+			"phase", "build.start",
+			"service", factory.ServiceName,
+			"error_category", "systemd_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
 		return fmt.Errorf("starting build service %s: %w", factory.ServiceName, err)
 	}
+	slog.Debug("started build service",
+		"phase", "build.start",
+		"service", factory.ServiceName,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return nil
 }
 
 func cmdShims(dir string, remove bool) error {
+	return cmdShimsIn(dir, shim.Dir, remove)
+}
+
+func cmdShimsIn(dir, shimDir string, remove bool) error {
+	start := time.Now()
 	if remove {
-		removed, err := shim.Remove(shim.Dir)
+		removed, err := shim.Remove(shimDir)
 		for _, p := range removed {
 			fmt.Println("removed", p)
 		}
 		if err != nil {
+			slog.Debug("failed to remove shims",
+				"phase", "shims.remove",
+				"error_category", "shim_error",
+				"duration_ms", time.Since(start).Milliseconds(),
+				"err", err,
+			)
 			return fmt.Errorf("removing shims: %w", err)
 		}
+		slog.Debug("removed shims",
+			"phase", "shims.remove",
+			"count", len(removed),
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return nil
 	}
 	m, err := manifest.Load(dir)
@@ -302,17 +341,36 @@ func cmdShims(dir string, remove bool) error {
 	if pm == "" {
 		p, err := host.DetectPM()
 		if err != nil {
+			slog.Debug("failed to detect package manager for shims",
+				"phase", "shims.install",
+				"error_category", "pm_detect_error",
+				"duration_ms", time.Since(start).Milliseconds(),
+				"err", err,
+			)
 			return fmt.Errorf("detecting package manager: %w", err)
 		}
 		pm = p
 	}
-	installed, err := shim.Install(shim.Dir, pm)
+	installed, err := shim.Install(shimDir, pm)
 	for _, p := range installed {
 		fmt.Println("installed", p)
 	}
 	if err != nil {
+		slog.Debug("failed to install shims",
+			"phase", "shims.install",
+			"pm", pm,
+			"error_category", "shim_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
 		return fmt.Errorf("installing shims: %w", err)
 	}
+	slog.Debug("installed shims",
+		"phase", "shims.install",
+		"pm", pm,
+		"count", len(installed),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	fmt.Println("mutating package commands now redirect to remora; read-only ones pass through")
 	return nil
 }

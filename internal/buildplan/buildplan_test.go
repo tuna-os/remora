@@ -1,7 +1,9 @@
 package buildplan
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -557,4 +559,98 @@ func TestApplyPlanErrorNamesFailingPhase(t *testing.T) {
 	if _, _, err := ApplyPlan(&manifest.Manifest{}); err == nil || !strings.Contains(err.Error(), "inspecting bootc deployment") {
 		t.Fatalf("ApplyPlan err = %v, want inspecting bootc deployment phase", err)
 	}
+}
+
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	return &buf
+}
+
+func TestBuildplanFailuresEmitSlogErrorCategories(t *testing.T) {
+	t.Run("reconcile base resolve failure", func(t *testing.T) {
+		t.Setenv("PATH", "/nonexistent-dir")
+		buf := captureSlog(t)
+		_ = Reconcile(t.TempDir(), &manifest.Manifest{}, false, false, t.TempDir(), "/usr/bin/remora", func() error { return nil })
+		out := buf.String()
+		if !strings.Contains(out, "phase=reconcile") || !strings.Contains(out, "error_category=base_resolve_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("reconcile pm detect failure", func(t *testing.T) {
+		putOnPath(t, "podman", "#!/bin/sh\nexit 1\n")
+		buf := captureSlog(t)
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc"}
+		_ = Reconcile(t.TempDir(), m, false, false, t.TempDir(), "/usr/bin/remora", func() error { return nil })
+		out := buf.String()
+		if !strings.Contains(out, "phase=pm.resolve") || !strings.Contains(out, "error_category=pm_detect_error") ||
+			!strings.Contains(out, "phase=reconcile") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("reconcile context generate failure", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "build_files"), []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc", PackageManager: "apt"}
+		_ = Reconcile(dir, m, false, false, t.TempDir(), "/usr/bin/remora", func() error { return nil })
+		out := buf.String()
+		if !strings.Contains(out, "phase=reconcile") || !strings.Contains(out, "error_category=context_generate_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("reconcile units failure", func(t *testing.T) {
+		buf := captureSlog(t)
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc", PackageManager: "apt"}
+		_ = Reconcile(t.TempDir(), m, false, true, t.TempDir(), "/usr/bin/remora", func() error {
+			return errors.New("boom")
+		})
+		out := buf.String()
+		if !strings.Contains(out, "phase=reconcile") || !strings.Contains(out, "error_category=systemd_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("upgrade and rebase registry failure", func(t *testing.T) {
+		putOnPath(t, "skopeo", "#!/bin/sh\nexit 1\n")
+		dir := t.TempDir()
+		if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:old"); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		_, _, _ = UpgradeBase(dir, &manifest.Manifest{})
+		if !strings.Contains(buf.String(), "phase=base.upgrade") || !strings.Contains(buf.String(), "error_category=registry_error") {
+			t.Errorf("UpgradeBase slog output = %q", buf.String())
+		}
+		buf.Reset()
+		_, _ = RebaseBase(dir, &manifest.Manifest{}, "docker.io/library/debian:13")
+		if !strings.Contains(buf.String(), "phase=base.rebase") || !strings.Contains(buf.String(), "error_category=registry_error") {
+			t.Errorf("RebaseBase slog output = %q", buf.String())
+		}
+	})
+
+	t.Run("apply plan image missing and bootc error", func(t *testing.T) {
+		putOnPath(t, "podman", "#!/bin/sh\nexit 125\n")
+		buf := captureSlog(t)
+		_, _, _ = ApplyPlan(&manifest.Manifest{})
+		if !strings.Contains(buf.String(), "phase=apply.plan") || !strings.Contains(buf.String(), "error_category=image_missing") {
+			t.Errorf("ApplyPlan missing image slog output = %q", buf.String())
+		}
+
+		putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
+		putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
+		buf.Reset()
+		_, _, _ = ApplyPlan(&manifest.Manifest{})
+		if !strings.Contains(buf.String(), "phase=apply.plan") || !strings.Contains(buf.String(), "error_category=bootc_error") {
+			t.Errorf("ApplyPlan bootc failure slog output = %q", buf.String())
+		}
+	})
 }

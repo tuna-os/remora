@@ -287,3 +287,127 @@ exit 1
 		t.Fatalf("cmdApply error = %v, want bootc switch phase", err)
 	}
 }
+
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	return &buf
+}
+
+func TestRunRemoraDiagnosticsEnvEnablesSlogDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{
+		Base:           "quay.io/fedora/fedora-bootc@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		PackageManager: "dnf",
+		Packages:       []string{"htop"},
+	}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("REMORA_DIAGNOSTICS", "0")
+	offStderr := captureStderr(t, func() {
+		if err := run([]string{"--dir", dir, "generate"}); err != nil {
+			t.Fatalf("run(generate) = %v", err)
+		}
+	})
+	if strings.Contains(offStderr, "level=DEBUG") {
+		t.Errorf("REMORA_DIAGNOSTICS=0 emitted debug logs:\n%s", offStderr)
+	}
+
+	t.Setenv("REMORA_DIAGNOSTICS", "1")
+	onStderr := captureStderr(t, func() {
+		if err := run([]string{"--dir", dir, "generate"}); err != nil {
+			t.Fatalf("run(generate) with REMORA_DIAGNOSTICS=1 = %v", err)
+		}
+	})
+	for _, want := range []string{"level=DEBUG", "phase=manifest.load", "phase=base.resolve", "phase=context.generate", "phase=reconcile"} {
+		if !strings.Contains(onStderr, want) {
+			t.Errorf("REMORA_DIAGNOSTICS=1 stderr missing %q:\n%s", want, onStderr)
+		}
+	}
+}
+
+func TestStartBuildEmitsStartCompletionAndErrorEvents(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		putOnPath(t, "systemctl", "#!/bin/sh\nexit 0\n")
+		buf := captureSlog(t)
+		if err := startBuild(); err != nil {
+			t.Fatalf("startBuild() = %v", err)
+		}
+		out := buf.String()
+		for _, want := range []string{"phase=build.start", "starting build service", "started build service", "duration_ms="} {
+			if !strings.Contains(out, want) {
+				t.Errorf("slog output missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("failure", func(t *testing.T) {
+		putOnPath(t, "systemctl", "#!/bin/sh\nexit 1\n")
+		buf := captureSlog(t)
+		if err := startBuild(); err == nil {
+			t.Fatal("startBuild() = nil, want error")
+		}
+		out := buf.String()
+		for _, want := range []string{"phase=build.start", "error_category=systemd_error", "duration_ms="} {
+			if !strings.Contains(out, want) {
+				t.Errorf("slog output missing %q:\n%s", want, out)
+			}
+		}
+	})
+}
+
+func TestCmdShimsErrorEmitsSlogCategory(t *testing.T) {
+	dir := t.TempDir()
+	buf := captureSlog(t)
+	if err := os.WriteFile(filepath.Join(dir, "remora.yaml"), []byte("packages: [unclosed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := cmdShims(dir, false)
+	if err == nil {
+		t.Fatal("cmdShims with malformed manifest = nil, want error")
+	}
+	out := buf.String()
+	if !strings.Contains(out, "error_category=manifest_parse_error") {
+		t.Errorf("slog output missing error_category=manifest_parse_error:\n%s", out)
+	}
+
+	t.Run("install failure and success", func(t *testing.T) {
+		m := &manifest.Manifest{PackageManager: "dnf"}
+		stateDir := t.TempDir()
+		if err := m.Save(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		if err := cmdShimsIn(stateDir, blocker, false); err == nil {
+			t.Fatal("cmdShimsIn on file path = nil, want error")
+		}
+		if !strings.Contains(buf.String(), "phase=shims.install") || !strings.Contains(buf.String(), "error_category=shim_error") {
+			t.Errorf("install failure slog = %q", buf.String())
+		}
+
+		shimDir := t.TempDir()
+		buf.Reset()
+		if err := cmdShimsIn(stateDir, shimDir, false); err != nil {
+			t.Fatalf("cmdShimsIn install = %v", err)
+		}
+		if !strings.Contains(buf.String(), "phase=shims.install") || !strings.Contains(buf.String(), "duration_ms=") {
+			t.Errorf("install success slog = %q", buf.String())
+		}
+		buf.Reset()
+		if err := cmdShimsIn(stateDir, shimDir, true); err != nil {
+			t.Fatalf("cmdShimsIn remove = %v", err)
+		}
+		if !strings.Contains(buf.String(), "phase=shims.remove") || !strings.Contains(buf.String(), "duration_ms=") {
+			t.Errorf("remove success slog = %q", buf.String())
+		}
+	})
+}
