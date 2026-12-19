@@ -88,6 +88,18 @@ jobs:
           # Without a resolver the build still installs from the spec list.
           grep -q 'dnf -y install' "$D/Containerfile"
 
+      - name: Smoke the Nix layer without a container runtime
+        run: |
+          D=$(mktemp -d)
+          printf 'base: quay.io/fedora/fedora-bootc\npackage_manager: dnf\npackages: [htop]\nnix:\n  nixpkgs: github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567\n  packages: [hello]\n' > "$D/remora.yaml"
+          printf 'quay.io/fedora/fedora-bootc@sha256:%064d\n' 0 > "$D/base"
+          ./remora generate --dir "$D"
+          grep -q ' AS nix-build' "$D/Containerfile"
+          grep -q 'COPY --from=nix-build' "$D/Containerfile"
+          grep -q '/nix/var/nix/profiles/remora' "$D/Containerfile"
+          # The three distro heredocs plus the Nix build script.
+          test "$(grep -c "<<'REMORA_EOF'" "$D/Containerfile")" = 4
+
   required-checks:
     if: always()
     needs: [test]
