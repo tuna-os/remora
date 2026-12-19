@@ -235,7 +235,7 @@ func TestContainerfileLockfileInstall(t *testing.T) {
 // entirely rather than emitting a COPY for a file that will not exist.
 func TestContainerfileLockfileIgnoredWithoutResolver(t *testing.T) {
 	m := &manifest.Manifest{Packages: []string{"htop"}}
-	for _, pmName := range []string{"apt", "zypper", "pacman", "portage", "apk"} {
+	for _, pmName := range []string{"zypper", "pacman", "portage", "apk"} {
 		cf, err := Containerfile(m, "base@sha256:abc", pmName, "remora.lock.yaml")
 		if err != nil {
 			t.Fatal(err)
@@ -245,6 +245,54 @@ func TestContainerfileLockfileIgnoredWithoutResolver(t *testing.T) {
 		}
 		if !strings.Contains(cf, "htop") {
 			t.Errorf("%s must fall back to installing from the spec list", pmName)
+		}
+	}
+}
+
+func TestContainerfileAptLockfileInstall(t *testing.T) {
+	m := &manifest.Manifest{Packages: []string{"htop", "vim"}}
+	cf, err := Containerfile(m, "base@sha256:abc", "apt", "remora.lock.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cf, "COPY remora.lock.yaml /run/remora/remora.lock.yaml") {
+		t.Error("lockfile must be COPYied into the build so podman keys the layer on it")
+	}
+	if !strings.Contains(cf, "apt-get install -y --no-install-recommends $lock_pkgs") {
+		t.Error("missing apt lockfile install command")
+	}
+	if strings.Contains(cf, "DEBIAN_FRONTEND=noninteractive apt-get install -y \\\n    htop") {
+		t.Error("must not also install from the spec list when a lockfile is used")
+	}
+	if strings.Index(cf, "COPY remora.lock.yaml") > strings.Index(cf, "lock_pkgs") {
+		t.Error("COPY must come before the install that reads it")
+	}
+	if !strings.Contains(cf, "rm -rf /run/remora ") {
+		t.Error("lockfile must be scrubbed from the image")
+	}
+	// Determinism has to hold for apt lockfile rendering too.
+	cf2, err := Containerfile(m, "base@sha256:abc", "apt", "remora.lock.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cf != cf2 {
+		t.Error("apt lockfile rendering is not deterministic")
+	}
+}
+
+// Debian and Alpine use dash/ash for /bin/sh, which reject `set -euo pipefail`.
+func TestContainerfilePortableShellPreamble(t *testing.T) {
+	m := &manifest.Manifest{Packages: []string{"htop"}}
+	for _, pm := range SupportedPMs() {
+		cf, err := Containerfile(m, "base@sha256:abc", pm, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(cf, "set -euo pipefail") {
+			t.Errorf("%s: Containerfile must not emit bare `set -euo pipefail` (fails under dash/ash)", pm)
+		}
+		if !strings.Contains(cf, "set -eu\n") {
+			t.Errorf("%s: Containerfile missing `set -eu`", pm)
 		}
 	}
 }
@@ -324,5 +372,21 @@ func TestContainerfileNoNixByDefault(t *testing.T) {
 	}
 	if n := strings.Count(out, "<<'REMORA_EOF'"); n != 3 {
 		t.Errorf("heredocs = %d, want 3", n)
+	}
+}
+
+func TestContainerfileNixInputs(t *testing.T) {
+	m := nixManifest()
+	pin := "github:owner/repo/" + strings.Repeat("c", 40)
+	m.Nix.Packages = append(m.Nix.Packages, "extra#mytool")
+	m.Nix.Inputs = map[string]manifest.NixInput{"extra": {URL: pin}}
+	out, err := Containerfile(m, "quay.io/fedora/fedora-bootc:latest", "dnf", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{`"extra#mytool"`, `extra = let f = builtins.getFlake "` + pin + `"`, "COPY --from=nix-build /out/ /"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("missing %q", w)
+		}
 	}
 }
