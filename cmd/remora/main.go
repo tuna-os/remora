@@ -4,7 +4,7 @@
 // Containerfile from it, and maintains a podman quadlet + timer that rebuild
 // the layered image on top of the newest base and rebase to it — the
 // container-native answer to "rpm-ostree install" on any dnf, zypper,
-// pacman, or apt based bootc image.
+// pacman, apt, portage, or apk based bootc image.
 package main
 
 import (
