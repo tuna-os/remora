@@ -169,11 +169,25 @@ image, so `bootc status` sees it and `bootc rollback` unwinds it. The profile
 is at `/nix/var/nix/profiles/remora`, and `/etc/profile.d/remora-nix.sh`
 puts its `bin` on `PATH`.
 
+Design and decisions: [proposal 0002](docs/proposals/0002-nix-packages.md).
+
 - The store is **read-only** at runtime. `nix profile install` on the running
   host cannot work; edit the manifest and rebuild instead.
 - There is no runtime GC. Paths leave the image when a rebuild drops them.
-- `nixpkgs` must name a commit, not a branch. Re-pinning it is a manual edit
-  for now.
+- `nixpkgs` must name a commit, not a branch. `remora upgrade` re-pins it:
+  it resolves the head of `nix.branch` (default `nixos-unstable`) with
+  `git ls-remote` and rewrites `nix.nixpkgs` in `remora.yaml`. Rewriting the
+  manifest does not preserve comments.
+- Extra flakes go under `nix.inputs`: a map of name to `{url, branch}`, where
+  `url` is `github:owner/repo/<40-hex rev>` (`nixpkgs` is a reserved name).
+  List their packages as `<input>#<attrpath>`; a bare path still means
+  nixpkgs. `remora upgrade` re-pins each input that sets `branch`, and leaves
+  the others alone.
+- `remora install --nix ripgrep helix` and `remora remove --nix ripgrep` edit
+  `nix.packages` (attribute paths, validated) and rebuild, honouring
+  `--no-build`. `install --nix` needs an existing `nix:` section with a pinned
+  `nixpkgs`; it never creates one. Removing the last package drops the whole
+  `nix:` section, and with it the Nix layer.
 - Editing `packages:` does not rebuild the Nix closure, and editing `nix:`
   does not rebuild the package layer.
 - The Containerfile gains one more `<<'REMORA_EOF'` heredoc (in the Nix
@@ -277,11 +291,11 @@ yesterday's. With a lockfile the cache key is the *resolved set*: nothing
 changed upstream ⇒ byte-identical lockfile ⇒ the `COPY` hits cache ⇒ identical
 image digest ⇒ `remora apply` skips the rebase entirely.
 
-Today this is implemented for **dnf**, using
-[`dnf5 manifest`](https://github.com/rpm-software-management/dnf5)
-(`dnf5-plugin-manifest`). Resolution runs in a container started from the base
-image, never on the host — the base image's repositories and installed set are
-what the build will actually see.
+Today this is implemented for **dnf** (using
+[`dnf5 manifest`](https://github.com/rpm-software-management/dnf5) /
+`dnf5-plugin-manifest`) and **apt** (using `apt-get` simulation). Resolution
+runs in a container started from the base image, never on the host — the base
+image's repositories and installed set are what the build will actually see.
 
 It is entirely best-effort. If podman is missing, the plugin is not installed
 in the base image, or resolution fails, remora falls back to installing from
@@ -337,6 +351,8 @@ installed quadlet and timer follow the state directory that `remora init` set
 them up for. A command given another `--dir` writes the build context of that
 directory. It leaves installed units unchanged and prints a warning that names
 their directory.
+`--verbose` (or `REMORA_DIAGNOSTICS=1`) emits structured `slog` diagnostic logs
+to stderr (useful for systemd runs via a unit drop-in).
 `--apply` and `--soft-reboot auto|required` on `apply` pass through to
 `bootc switch` to reboot immediately.
 
@@ -366,6 +382,10 @@ pinned base and stages it again. See
 [runbooks/rollback-a-bad-remora-build.md](runbooks/rollback-a-bad-remora-build.md)
 for the full recovery procedure — stop the automation first, then roll back,
 then find and undo the input that broke.
+
+For diagnosing build failures, inspecting the generated `Containerfile`,
+debugging `podman build` manually, and checking timer logs, see the
+[troubleshooting guide](docs/troubleshooting.md).
 
 ## Building
 

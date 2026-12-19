@@ -1,8 +1,10 @@
 package factory
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,6 +105,14 @@ func TestInstallUupdHook(t *testing.T) {
 	}
 }
 
+func rootOwnedStat(string) (uint32, os.FileMode, error) {
+	return 0, 0o755, nil
+}
+
+func checkRootOwned(exe string) error {
+	return CheckExecutableWith(exe, rootOwnedStat)
+}
+
 func TestInstallUnits(t *testing.T) {
 	root := t.TempDir()
 	dir := "/srv/remora"
@@ -114,7 +124,7 @@ func TestInstallUnits(t *testing.T) {
 		t.Fatal(err)
 	}
 	var reloaded int
-	err := InstallUnits(m, dir, root, exe, func() error {
+	err := InstallUnits(m, dir, root, exe, checkRootOwned, func() error {
 		reloaded++
 		return nil
 	})
@@ -145,7 +155,7 @@ func TestInstallUnitsReloadErrorPropagates(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := errors.New("daemon-reload failed")
-	err := InstallUnits(&manifest.Manifest{}, "/srv/remora", root, "/usr/bin/remora", func() error {
+	err := InstallUnits(&manifest.Manifest{}, "/srv/remora", root, "/usr/bin/remora", checkRootOwned, func() error {
 		return want
 	})
 	if !errors.Is(err, want) {
@@ -165,7 +175,7 @@ func TestInstallUnitsFailureStopsBeforeReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloaded := false
-	err := InstallUnits(&manifest.Manifest{}, "/srv/remora", root, "/usr/bin/remora", func() error {
+	err := InstallUnits(&manifest.Manifest{}, "/srv/remora", root, "/usr/bin/remora", checkRootOwned, func() error {
 		reloaded = true
 		return nil
 	})
@@ -332,8 +342,9 @@ func TestDisableTriggersTimerFailureKeepsHook(t *testing.T) {
 func TestArmUupdHookReloadErrorPropagates(t *testing.T) {
 	root := t.TempDir()
 	var calls []string
-	if err := ArmUupdHook(root, recordSystemctl(&calls, "daemon-reload")); err == nil {
-		t.Fatal("ArmUupdHook = nil, want the reload error")
+	err := ArmUupdHook(root, recordSystemctl(&calls, "daemon-reload"))
+	if err == nil || !strings.Contains(err.Error(), "reloading systemd") {
+		t.Fatalf("ArmUupdHook = %v, want reloading systemd error", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, UupdDropinPath)); err != nil {
 		t.Errorf("hook not written before reload: %v", err)
@@ -373,7 +384,7 @@ func TestUpdateUnitsSkipsWithoutQuadlet(t *testing.T) {
 		}
 		reloads := 0
 		warning, err := captureStderr(t, func() error {
-			return UpdateUnits(&manifest.Manifest{}, "/tmp/other", root, "/usr/bin/remora", func() error {
+			return UpdateUnits(&manifest.Manifest{}, "/tmp/other", root, "/usr/bin/remora", func(string) error { return nil }, func() error {
 				reloads++
 				return nil
 			})
@@ -411,7 +422,7 @@ func TestUpdateUnitsMatchesOwnerAndProtectsOthers(t *testing.T) {
 	}
 
 	host := &manifest.Manifest{Image: "localhost/remora:v1", Schedule: "daily"}
-	if err := InstallUnits(host, hostDir, root, exe, reload); err != nil {
+	if err := InstallUnits(host, hostDir, root, exe, func(string) error { return nil }, reload); err != nil {
 		t.Fatal(err)
 	}
 	wantQuadlet := Quadlet(host, hostDir, exe)
@@ -420,7 +431,7 @@ func TestUpdateUnitsMatchesOwnerAndProtectsOthers(t *testing.T) {
 	// Another --dir leaves both units byte-identical, skips reload, and warns.
 	other := &manifest.Manifest{Image: "localhost/remora:other", Schedule: "weekly"}
 	warning, err := captureStderr(t, func() error {
-		return UpdateUnits(other, otherDir, root, exe, reload)
+		return UpdateUnits(other, otherDir, root, exe, func(string) error { return nil }, reload)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -443,7 +454,7 @@ func TestUpdateUnitsMatchesOwnerAndProtectsOthers(t *testing.T) {
 	// Same state directory (even uncleaned with trailing slash) updates units.
 	hostUpdated := &manifest.Manifest{Image: "localhost/remora:v2", Schedule: "weekly"}
 	warning, err = captureStderr(t, func() error {
-		return UpdateUnits(hostUpdated, hostDir+"/", root, exe, reload)
+		return UpdateUnits(hostUpdated, hostDir+"/", root, exe, func(string) error { return nil }, reload)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -471,7 +482,7 @@ func TestUpdateUnitsIgnoresQuadletWithoutWorkingDirAndErrorsOnUnreadable(t *test
 	}
 	reloads := 0
 	warning, err := captureStderr(t, func() error {
-		return UpdateUnits(&manifest.Manifest{}, "/tmp/other", root, "/usr/bin/remora", func() error {
+		return UpdateUnits(&manifest.Manifest{}, "/tmp/other", root, "/usr/bin/remora", func(string) error { return nil }, func() error {
 			reloads++
 			return nil
 		})
@@ -491,9 +502,469 @@ func TestUpdateUnitsIgnoresQuadletWithoutWorkingDirAndErrorsOnUnreadable(t *test
 	if err := os.MkdirAll(filepath.Join(badRoot, QuadletPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := UpdateUnits(&manifest.Manifest{}, "/tmp/other", badRoot, "/usr/bin/remora", func() error {
+	if err := UpdateUnits(&manifest.Manifest{}, "/tmp/other", badRoot, "/usr/bin/remora", func(string) error { return nil }, func() error {
 		return nil
 	}); err == nil {
 		t.Fatal("expected error when quadlet path is a directory")
 	}
+}
+
+type fakeMeta struct {
+	uid  uint32
+	mode os.FileMode
+}
+
+func mapStat(entries map[string]fakeMeta) PathStat {
+	return func(path string) (uint32, os.FileMode, error) {
+		m, ok := entries[path]
+		if !ok {
+			return 0, 0, os.ErrNotExist
+		}
+		return m.uid, m.mode, nil
+	}
+}
+
+func TestCheckExecutableWith(t *testing.T) {
+	cases := []struct {
+		name      string
+		exe       string
+		entries   map[string]fakeMeta
+		wantErr   bool
+		wantParts []string
+	}{
+		{
+			name: "root owned 0755 chain",
+			exe:  "/usr/local/bin/remora",
+			entries: map[string]fakeMeta{
+				"/":                     {0, os.ModeDir | 0o555},
+				"/usr":                  {0, os.ModeDir | 0o755},
+				"/usr/local":            {0, os.ModeDir | 0o755},
+				"/usr/local/bin":        {0, os.ModeDir | 0o755},
+				"/usr/local/bin/remora": {0, 0o755},
+			},
+		},
+		{
+			name: "Debian root:staff 2775 directory allowed",
+			exe:  "/usr/local/bin/remora",
+			entries: map[string]fakeMeta{
+				"/":                     {0, os.ModeDir | 0o755},
+				"/usr":                  {0, os.ModeDir | 0o755},
+				"/usr/local":            {0, os.ModeDir | os.ModeSetgid | 0o775},
+				"/usr/local/bin":        {0, os.ModeDir | os.ModeSetgid | 0o775},
+				"/usr/local/bin/remora": {0, 0o755},
+			},
+		},
+		{
+			name: "group-writable 0775 executable refused",
+			exe:  "/usr/local/bin/remora",
+			entries: map[string]fakeMeta{
+				"/":                     {0, os.ModeDir | 0o755},
+				"/usr":                  {0, os.ModeDir | 0o755},
+				"/usr/local":            {0, os.ModeDir | 0o755},
+				"/usr/local/bin":        {0, os.ModeDir | 0o755},
+				"/usr/local/bin/remora": {0, 0o775},
+			},
+			wantErr:   true,
+			wantParts: []string{"/usr/local/bin/remora", "group", supportedInstallCmd},
+		},
+		{
+			name:      "empty path refused",
+			exe:       "",
+			wantErr:   true,
+			wantParts: []string{supportedInstallCmd},
+		},
+		{
+			name:      "relative path refused",
+			exe:       "remora",
+			wantErr:   true,
+			wantParts: []string{"remora", supportedInstallCmd},
+		},
+		{
+			name:      "root directory refused",
+			exe:       "/",
+			wantErr:   true,
+			wantParts: []string{supportedInstallCmd},
+		},
+		{
+			name: "directory executable refused",
+			exe:  "/usr/local/bin",
+			entries: map[string]fakeMeta{
+				"/":              {0, os.ModeDir | 0o755},
+				"/usr":           {0, os.ModeDir | 0o755},
+				"/usr/local":     {0, os.ModeDir | 0o755},
+				"/usr/local/bin": {0, os.ModeDir | 0o755},
+			},
+			wantErr:   true,
+			wantParts: []string{"/usr/local/bin", supportedInstallCmd},
+		},
+		{
+			name: "non-root executable refused",
+			exe:  "/home/alice/Downloads/remora",
+			entries: map[string]fakeMeta{
+				"/":                            {0, os.ModeDir | 0o755},
+				"/home":                        {0, os.ModeDir | 0o755},
+				"/home/alice":                  {1000, os.ModeDir | 0o755},
+				"/home/alice/Downloads":        {1000, os.ModeDir | 0o755},
+				"/home/alice/Downloads/remora": {1000, 0o755},
+			},
+			wantErr:   true,
+			wantParts: []string{"/home/alice/Downloads/remora", supportedInstallCmd},
+		},
+		{
+			name: "world-writable executable refused",
+			exe:  "/usr/local/bin/remora",
+			entries: map[string]fakeMeta{
+				"/":                     {0, os.ModeDir | 0o755},
+				"/usr":                  {0, os.ModeDir | 0o755},
+				"/usr/local":            {0, os.ModeDir | 0o755},
+				"/usr/local/bin":        {0, os.ModeDir | 0o755},
+				"/usr/local/bin/remora": {0, 0o757},
+			},
+			wantErr:   true,
+			wantParts: []string{"/usr/local/bin/remora", supportedInstallCmd},
+		},
+		{
+			name: "world-writable sticky parent dir (/tmp) refused",
+			exe:  "/tmp/remora",
+			entries: map[string]fakeMeta{
+				"/":           {0, os.ModeDir | 0o755},
+				"/tmp":        {0, os.ModeDir | os.ModeSticky | 0o777},
+				"/tmp/remora": {0, 0o755},
+			},
+			wantErr:   true,
+			wantParts: []string{"/tmp/remora", "/tmp", supportedInstallCmd},
+		},
+		{
+			name: "non-root ancestor above root-owned dir refused",
+			exe:  "/home/alice/rootdir/remora",
+			entries: map[string]fakeMeta{
+				"/":                          {0, os.ModeDir | 0o755},
+				"/home":                      {0, os.ModeDir | 0o755},
+				"/home/alice":                {1000, os.ModeDir | 0o755},
+				"/home/alice/rootdir":        {0, os.ModeDir | 0o755},
+				"/home/alice/rootdir/remora": {0, 0o755},
+			},
+			wantErr:   true,
+			wantParts: []string{"/home/alice/rootdir/remora", "/home/alice", supportedInstallCmd},
+		},
+		{
+			name: "world-writable ancestor above safe subdirs refused",
+			exe:  "/opt/world/sub/remora",
+			entries: map[string]fakeMeta{
+				"/":                     {0, os.ModeDir | 0o755},
+				"/opt":                  {0, os.ModeDir | 0o755},
+				"/opt/world":            {0, os.ModeDir | 0o777},
+				"/opt/world/sub":        {0, os.ModeDir | 0o755},
+				"/opt/world/sub/remora": {0, 0o755},
+			},
+			wantErr:   true,
+			wantParts: []string{"/opt/world/sub/remora", "/opt/world", supportedInstallCmd},
+		},
+		{
+			name: "non-root root dir refused",
+			exe:  "/usr/local/bin/remora",
+			entries: map[string]fakeMeta{
+				"/":                     {1000, os.ModeDir | 0o755},
+				"/usr":                  {0, os.ModeDir | 0o755},
+				"/usr/local":            {0, os.ModeDir | 0o755},
+				"/usr/local/bin":        {0, os.ModeDir | 0o755},
+				"/usr/local/bin/remora": {0, 0o755},
+			},
+			wantErr:   true,
+			wantParts: []string{"/usr/local/bin/remora", "/", supportedInstallCmd},
+		},
+		{
+			name:      "missing executable refused",
+			exe:       "/usr/local/bin/remora",
+			entries:   map[string]fakeMeta{},
+			wantErr:   true,
+			wantParts: []string{"/usr/local/bin/remora", supportedInstallCmd},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := CheckExecutableWith(c.exe, mapStat(c.entries))
+			if (err != nil) != c.wantErr {
+				t.Fatalf("CheckExecutableWith(%q) = %v, wantErr %v", c.exe, err, c.wantErr)
+			}
+			if err == nil {
+				return
+			}
+			for _, part := range c.wantParts {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("error %q missing %q", err.Error(), part)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckExecutableSymlinks(t *testing.T) {
+	t.Run("bootc /usr/local symlink to root:staff 2775 accepted", func(t *testing.T) {
+		lstat := mapStat(map[string]fakeMeta{
+			"/":                        {0, os.ModeDir | 0o555},
+			"/usr":                     {0, os.ModeDir | 0o755},
+			"/usr/local":               {0, os.ModeSymlink | 0o777},
+			"/usr/local/bin":           {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin/remora":    {0, 0o755},
+			"/var":                     {0, os.ModeDir | 0o755},
+			"/var/usrlocal":            {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/var/usrlocal/bin":        {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/var/usrlocal/bin/remora": {0, 0o755},
+		})
+		stat := mapStat(map[string]fakeMeta{
+			"/":                        {0, os.ModeDir | 0o555},
+			"/usr":                     {0, os.ModeDir | 0o755},
+			"/usr/local":               {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin":           {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin/remora":    {0, 0o755},
+			"/var":                     {0, os.ModeDir | 0o755},
+			"/var/usrlocal":            {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/var/usrlocal/bin":        {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/var/usrlocal/bin/remora": {0, 0o755},
+		})
+		eval := func(string) (string, error) { return "/var/usrlocal/bin/remora", nil }
+		if err := checkExecutable("/usr/local/bin/remora", lstat, stat, eval); err != nil {
+			t.Fatalf("unexpected error for bootc symlink layout: %v", err)
+		}
+	})
+
+	t.Run("root-owned symlink pointing into user home refused", func(t *testing.T) {
+		entries := map[string]fakeMeta{
+			"/":                          {0, os.ModeDir | 0o755},
+			"/usr":                       {0, os.ModeDir | 0o755},
+			"/usr/local":                 {0, os.ModeDir | 0o755},
+			"/usr/local/bin":             {0, os.ModeDir | 0o755},
+			"/usr/local/bin/remora":      {0, os.ModeSymlink | 0o777},
+			"/home":                      {0, os.ModeDir | 0o755},
+			"/home/alice":                {1000, os.ModeDir | 0o755},
+			"/home/alice/rootdir":        {0, os.ModeDir | 0o755},
+			"/home/alice/rootdir/remora": {0, 0o755},
+		}
+		statEntries := map[string]fakeMeta{}
+		for k, v := range entries {
+			statEntries[k] = v
+		}
+		statEntries["/usr/local/bin/remora"] = fakeMeta{0, 0o755}
+		eval := func(string) (string, error) { return "/home/alice/rootdir/remora", nil }
+		err := checkExecutable("/usr/local/bin/remora", mapStat(entries), mapStat(statEntries), eval)
+		if err == nil {
+			t.Fatal("expected error for symlink targeting user home directory")
+		}
+		if !strings.Contains(err.Error(), "/home/alice") {
+			t.Errorf("error %q should name offending ancestor /home/alice", err.Error())
+		}
+	})
+
+	t.Run("non-root symlink inside root:staff dir refused", func(t *testing.T) {
+		lstat := mapStat(map[string]fakeMeta{
+			"/":                     {0, os.ModeDir | 0o755},
+			"/usr":                  {0, os.ModeDir | 0o755},
+			"/usr/local":            {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin":        {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin/remora": {1000, os.ModeSymlink | 0o777},
+		})
+		stat := mapStat(map[string]fakeMeta{
+			"/":                     {0, os.ModeDir | 0o755},
+			"/usr":                  {0, os.ModeDir | 0o755},
+			"/usr/local":            {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin":        {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin/remora": {0, 0o755},
+		})
+		eval := func(string) (string, error) { return "/usr/bin/remora", nil }
+		if err := checkExecutable("/usr/local/bin/remora", lstat, stat, eval); err == nil {
+			t.Fatal("expected error for non-root symlink")
+		}
+	})
+}
+
+func TestCheckExecutableRealFS(t *testing.T) {
+	if err := CheckExecutable("/nonexistent-remora-path/remora"); err == nil {
+		t.Fatal("expected error for nonexistent path")
+	}
+	if os.Getuid() == 0 {
+		return
+	}
+	bin := filepath.Join(t.TempDir(), "remora")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := CheckExecutable(bin)
+	if err == nil {
+		t.Fatalf("CheckExecutable(%q) succeeded as uid %d, want refusal", bin, os.Getuid())
+	}
+	if !strings.Contains(err.Error(), supportedInstallCmd) {
+		t.Errorf("error %q missing %q", err.Error(), supportedInstallCmd)
+	}
+}
+
+func TestInstallUnitsRefusesUntrustedExecutableAndKeepsExisting(t *testing.T) {
+	root := t.TempDir()
+	quadletPath := filepath.Join(root, QuadletPath)
+	timerPath := filepath.Join(root, TimerPath)
+	for p, body := range map[string]string{
+		quadletPath: "existing-quadlet\n",
+		timerPath:   "existing-timer\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reloaded := false
+	deny := func(exe string) error {
+		return CheckExecutableWith(exe, mapStat(map[string]fakeMeta{
+			"/":                  {0, os.ModeDir | 0o755},
+			"/home":              {0, os.ModeDir | 0o755},
+			"/home/alice":        {1000, os.ModeDir | 0o755},
+			"/home/alice/remora": {1000, 0o755},
+		}))
+	}
+	err := InstallUnits(&manifest.Manifest{Image: "localhost/changed:latest"}, "/etc/remora", root, "/home/alice/remora", deny, func() error {
+		reloaded = true
+		return nil
+	})
+	if err == nil {
+		t.Fatal("InstallUnits = nil, want error for untrusted executable")
+	}
+	if !strings.Contains(err.Error(), "/home/alice/remora") || !strings.Contains(err.Error(), supportedInstallCmd) {
+		t.Errorf("error %q should name executable path and install command", err.Error())
+	}
+	if reloaded {
+		t.Error("reload must not be called when executable check fails")
+	}
+	if got := readFile(t, quadletPath); got != "existing-quadlet\n" {
+		t.Errorf("quadlet modified on refusal: got %q", got)
+	}
+	if got := readFile(t, timerPath); got != "existing-timer\n" {
+		t.Errorf("timer modified on refusal: got %q", got)
+	}
+}
+
+func TestUpdateUnitsSkipsCheckWhenUninstalledAndRefusesWhenInstalled(t *testing.T) {
+	deny := func(exe string) error {
+		return CheckExecutableWith(exe, mapStat(map[string]fakeMeta{
+			"/":                  {0, os.ModeDir | 0o755},
+			"/home":              {0, os.ModeDir | 0o755},
+			"/home/alice":        {1000, os.ModeDir | 0o755},
+			"/home/alice/remora": {1000, 0o755},
+		}))
+	}
+
+	// No units installed under root: unprivileged `generate --dir <tmp>` skips unit writes and check.
+	emptyRoot := t.TempDir()
+	reloaded := false
+	if err := UpdateUnits(&manifest.Manifest{}, "/tmp/work", emptyRoot, "/home/alice/remora", deny, func() error {
+		reloaded = true
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateUnits with no installed units = %v, want nil", err)
+	}
+	if reloaded {
+		t.Error("reload called when no units were installed")
+	}
+
+	// Units installed under root: UpdateUnits refuses untrusted executable and leaves units intact.
+	installedRoot := t.TempDir()
+	quadletPath := filepath.Join(installedRoot, QuadletPath)
+	if err := os.MkdirAll(filepath.Dir(quadletPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(quadletPath, []byte("existing-quadlet\nSetWorkingDirectory=/tmp/work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := UpdateUnits(&manifest.Manifest{}, "/tmp/work", installedRoot, "/home/alice/remora", deny, func() error {
+		reloaded = true
+		return nil
+	})
+	if err == nil {
+		t.Fatal("UpdateUnits with installed units and untrusted exe = nil, want error")
+	}
+	if reloaded {
+		t.Error("reload called when UpdateUnits refused untrusted executable")
+	}
+	if got := readFile(t, quadletPath); got != "existing-quadlet\nSetWorkingDirectory=/tmp/work\n" {
+		t.Errorf("quadlet modified on refusal: got %q", got)
+	}
+}
+
+func TestTriggerErrorsNamePhase(t *testing.T) {
+	root := t.TempDir()
+	var calls []string
+	if err := EnableTriggers(root, false, recordSystemctl(&calls, "enable")); err == nil || !strings.Contains(err.Error(), "enabling timer") {
+		t.Fatalf("EnableTriggers err = %v, want enabling timer phase", err)
+	}
+	if err := DisableTriggers(root, recordSystemctl(&calls, "disable")); err == nil || !strings.Contains(err.Error(), "disabling timer") {
+		t.Fatalf("DisableTriggers err = %v, want disabling timer phase", err)
+	}
+}
+
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	return &buf
+}
+
+func TestFactoryFailuresEmitSlogErrorCategories(t *testing.T) {
+	t.Run("WriteContext failure", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "build_files"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		if err := WriteContext(dir, &manifest.Manifest{}, "base:latest", "dnf", ""); err == nil {
+			t.Fatal("WriteContext = nil, want error")
+		}
+		if !strings.Contains(buf.String(), "phase=context.generate") || !strings.Contains(buf.String(), "error_category=context_generate_error") {
+			t.Errorf("slog output = %q", buf.String())
+		}
+	})
+
+	t.Run("ArmUupdHook failure", func(t *testing.T) {
+		buf := captureSlog(t)
+		var calls []string
+		if err := ArmUupdHook(t.TempDir(), recordSystemctl(&calls, "daemon-reload")); err == nil {
+			t.Fatal("ArmUupdHook = nil, want error")
+		}
+		if !strings.Contains(buf.String(), "phase=uupd.arm") || !strings.Contains(buf.String(), "error_category=systemd_error") {
+			t.Errorf("slog output = %q", buf.String())
+		}
+	})
+
+	t.Run("EnableTriggers and DisableTriggers failure", func(t *testing.T) {
+		buf := captureSlog(t)
+		var calls []string
+		_ = EnableTriggers(t.TempDir(), false, recordSystemctl(&calls, "enable"))
+		if !strings.Contains(buf.String(), "phase=triggers.enable") || !strings.Contains(buf.String(), "error_category=systemd_error") {
+			t.Errorf("EnableTriggers slog output = %q", buf.String())
+		}
+		buf.Reset()
+		_ = DisableTriggers(t.TempDir(), recordSystemctl(&calls, "disable"))
+		if !strings.Contains(buf.String(), "phase=triggers.disable") || !strings.Contains(buf.String(), "error_category=systemd_error") {
+			t.Errorf("DisableTriggers slog output = %q", buf.String())
+		}
+	})
+
+	t.Run("InstallUnits and UpdateUnits failure", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "etc"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		_ = InstallUnits(&manifest.Manifest{}, "/srv/remora", root, "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		if !strings.Contains(buf.String(), "phase=units.reconcile") || !strings.Contains(buf.String(), "error_category=systemd_error") {
+			t.Errorf("InstallUnits slog output = %q", buf.String())
+		}
+		buf.Reset()
+		_ = UpdateUnits(&manifest.Manifest{}, "/srv/remora", root, "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		if !strings.Contains(buf.String(), "phase=units.reconcile") || !strings.Contains(buf.String(), "error_category=systemd_error") {
+			t.Errorf("UpdateUnits slog output = %q", buf.String())
+		}
+	})
 }
