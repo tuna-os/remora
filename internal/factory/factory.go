@@ -329,7 +329,10 @@ func checkComponent(exe, path string, isExe bool, lstat, stat PathStat) error {
 		}
 		// The binary itself must never be group-writable. Directories may be:
 		// Debian creates /usr/local/bin as root:staff 2775, and the documented
-		// install target must stay accepted (hive decision on issue #185).
+		// install target must stay accepted. This replaces the issue body's
+		// "not writable by group" for directories; it is recorded in the hive
+		// comment on issue #185 (issuecomment-7530441767), whose "Done when"
+		// requires a root:staff 2775 directory to be accepted.
 		if isExe && mode&0o020 != 0 {
 			return untrustedExeError(exe, path, fmt.Sprintf("writable by its group (mode %04o)", mode.Perm()))
 		}
