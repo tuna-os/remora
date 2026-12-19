@@ -169,6 +169,8 @@ image, so `bootc status` sees it and `bootc rollback` unwinds it. The profile
 is at `/nix/var/nix/profiles/remora`, and `/etc/profile.d/remora-nix.sh`
 puts its `bin` on `PATH`.
 
+Design and decisions: [proposal 0002](docs/proposals/0002-nix-packages.md).
+
 - The store is **read-only** at runtime. `nix profile install` on the running
   host cannot work; edit the manifest and rebuild instead.
 - There is no runtime GC. Paths leave the image when a rebuild drops them.
