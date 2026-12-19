@@ -1,6 +1,10 @@
 package buildplan
 
 import (
+	"bytes"
+	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -215,10 +219,11 @@ func TestResolveLockClearsStaleLockfileOnEveryFallback(t *testing.T) {
 	}{
 		{"no packages", &manifest.Manifest{}, "dnf"},
 		{"explicitly disabled", &manifest.Manifest{Packages: []string{"htop"}, Lockfile: boolPtr(false)}, "dnf"},
-		{"package manager has no resolver", &manifest.Manifest{Packages: []string{"htop"}}, "apt"},
-		// dnf with no reachable podman/base: Available() fails, so this
+		{"package manager has no resolver", &manifest.Manifest{Packages: []string{"htop"}}, "zypper"},
+		// dnf/apt with no reachable podman/base: Available() fails, so this
 		// falls back too rather than failing the build.
-		{"resolver unavailable", &manifest.Manifest{Packages: []string{"htop"}}, "dnf"},
+		{"dnf resolver unavailable", &manifest.Manifest{Packages: []string{"htop"}}, "dnf"},
+		{"apt resolver unavailable", &manifest.Manifest{Packages: []string{"htop"}}, "apt"},
 	}
 	for _, c := range cases {
 		dir := t.TempDir()
@@ -259,11 +264,16 @@ func TestReconcileUpdatesRuntimeUnitsFromManifest(t *testing.T) {
 		Image:          "localhost/remora:first",
 		Schedule:       "daily",
 	}
+	checkRootExe := func(exe string) error {
+		return factory.CheckExecutableWith(exe, func(string) (uint32, os.FileMode, error) {
+			return 0, 0o755, nil
+		})
+	}
 	reloads := 0
 	installUnits := true
 	reconcile := func() {
 		t.Helper()
-		if err := Reconcile(dir, m, false, installUnits, root, "/usr/bin/remora", func() error {
+		if err := Reconcile(dir, m, false, installUnits, root, "/usr/bin/remora", checkRootExe, func() error {
 			reloads++
 			return nil
 		}); err != nil {
@@ -300,6 +310,71 @@ func TestReconcileUpdatesRuntimeUnitsFromManifest(t *testing.T) {
 	}
 	if got, want := readUnit(factory.TimerPath), factory.Timer(m); got != want {
 		t.Errorf("timer not reconciled from changed schedule:\n got %q\nwant %q", got, want)
+	}
+}
+
+// A command run with another --dir (a test, a CI smoke step, a trial build
+// context) must not take over the units of the state directory the host was
+// initialized with: the scheduled root build would follow it from then on.
+// It gets its build context and a warning that names the directory the units
+// belong to.
+func TestReconcileLeavesUnitsOfAnotherStateDirAlone(t *testing.T) {
+	root := t.TempDir()
+	hostDir := t.TempDir()
+	otherDir := t.TempDir()
+	for _, dir := range []string{hostDir, otherDir} {
+		if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:abc"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reloads := 0
+	reload := func() error {
+		reloads++
+		return nil
+	}
+	host := &manifest.Manifest{PackageManager: "dnf", Schedule: "daily"}
+	if err := Reconcile(hostDir, host, false, true, root, "/usr/bin/remora", func(string) error { return nil }, reload); err != nil {
+		t.Fatal(err)
+	}
+	wantQuadlet := factory.Quadlet(host, hostDir, "/usr/bin/remora")
+	wantTimer := factory.Timer(host)
+
+	stderr := os.Stderr
+	t.Cleanup(func() { os.Stderr = stderr })
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	other := &manifest.Manifest{PackageManager: "dnf", Image: "localhost/remora:other", Schedule: "weekly"}
+	err = Reconcile(otherDir, other, false, false, root, "/usr/bin/remora", func(string) error { return nil }, reload)
+	os.Stderr = stderr
+	_ = w.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	warning, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for path, want := range map[string]string{factory.QuadletPath: wantQuadlet, factory.TimerPath: wantTimer} {
+		got, err := os.ReadFile(filepath.Join(root, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("%s was rewritten for another state directory:\n got %q\nwant %q", path, got, want)
+		}
+	}
+	if reloads != 1 {
+		t.Errorf("systemd reloaded %d times, want 1 (the initial install only)", reloads)
+	}
+	if !strings.Contains(string(warning), hostDir) {
+		t.Errorf("no warning names the directory the units belong to (%s): %q", hostDir, warning)
+	}
+	if _, err := os.Stat(filepath.Join(otherDir, "Containerfile")); err != nil {
+		t.Errorf("the other state directory must still get its build context: %v", err)
 	}
 }
 
@@ -797,4 +872,343 @@ func TestRollbackSurvivesScheduledRebuildAndRestart(t *testing.T) {
 	if plan.Held || plan.Noop || !plan.ClearHold {
 		t.Fatalf("expected switch with ClearHold=true, got %+v", plan)
 	}
+}
+
+func TestReconcileExecutableOwnership(t *testing.T) {
+	setupDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:abc"); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	type meta struct {
+		uid  uint32
+		mode os.FileMode
+	}
+	makeCheck := func(entries map[string]meta) func(string) error {
+		return func(exe string) error {
+			return factory.CheckExecutableWith(exe, func(path string) (uint32, os.FileMode, error) {
+				e, ok := entries[path]
+				if !ok {
+					return 0, 0, os.ErrNotExist
+				}
+				return e.uid, e.mode, nil
+			})
+		}
+	}
+
+	t.Run("refuses untrusted executable and leaves existing units unchanged", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			exe     string
+			entries map[string]meta
+		}{
+			{
+				name: "executable not owned by root",
+				exe:  "/home/alice/Downloads/remora",
+				entries: map[string]meta{
+					"/":                            {0, os.ModeDir | 0o755},
+					"/home":                        {0, os.ModeDir | 0o755},
+					"/home/alice":                  {1000, os.ModeDir | 0o755},
+					"/home/alice/Downloads":        {1000, os.ModeDir | 0o755},
+					"/home/alice/Downloads/remora": {1000, 0o755},
+				},
+			},
+			{
+				name: "executable writable by others",
+				exe:  "/usr/local/bin/remora",
+				entries: map[string]meta{
+					"/":                     {0, os.ModeDir | 0o755},
+					"/usr":                  {0, os.ModeDir | 0o755},
+					"/usr/local":            {0, os.ModeDir | 0o755},
+					"/usr/local/bin":        {0, os.ModeDir | 0o755},
+					"/usr/local/bin/remora": {0, 0o757},
+				},
+			},
+			{
+				name: "root-owned directory inside non-root home",
+				exe:  "/home/alice/rootdir/remora",
+				entries: map[string]meta{
+					"/":                          {0, os.ModeDir | 0o755},
+					"/home":                      {0, os.ModeDir | 0o755},
+					"/home/alice":                {1000, os.ModeDir | 0o755},
+					"/home/alice/rootdir":        {0, os.ModeDir | 0o755},
+					"/home/alice/rootdir/remora": {0, 0o755},
+				},
+			},
+			{
+				name: "ancestor directory writable by others",
+				exe:  "/tmp/remora-bin/remora",
+				entries: map[string]meta{
+					"/":                      {0, os.ModeDir | 0o755},
+					"/tmp":                   {0, os.ModeDir | os.ModeSticky | 0o777},
+					"/tmp/remora-bin":        {0, os.ModeDir | 0o755},
+					"/tmp/remora-bin/remora": {0, 0o755},
+				},
+			},
+		}
+
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				dir := setupDir(t)
+				root := t.TempDir()
+				quadletPath := filepath.Join(root, factory.QuadletPath)
+				timerPath := filepath.Join(root, factory.TimerPath)
+				for p, content := range map[string]string{
+					quadletPath: "original-quadlet\n",
+					timerPath:   "original-timer\n",
+				} {
+					if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				reloaded := false
+				m := &manifest.Manifest{PackageManager: "dnf", Image: "localhost/remora:updated"}
+				err := Reconcile(dir, m, false, true, root, c.exe, makeCheck(c.entries), func() error {
+					reloaded = true
+					return nil
+				})
+				if err == nil {
+					t.Fatalf("Reconcile(%q) = nil, want error", c.exe)
+				}
+				if !strings.Contains(err.Error(), c.exe) || !strings.Contains(err.Error(), "sudo install -m 0755 remora /usr/local/bin/remora") {
+					t.Errorf("error %q missing executable path or install command", err.Error())
+				}
+				if reloaded {
+					t.Error("reload must not run on refusal")
+				}
+				if got, err := os.ReadFile(quadletPath); err != nil || string(got) != "original-quadlet\n" {
+					t.Errorf("quadlet changed on refusal: %q, err=%v", got, err)
+				}
+				if got, err := os.ReadFile(timerPath); err != nil || string(got) != "original-timer\n" {
+					t.Errorf("timer changed on refusal: %q, err=%v", got, err)
+				}
+			})
+		}
+	})
+
+	t.Run("accepts root:staff 2775 directory on path", func(t *testing.T) {
+		dir := setupDir(t)
+		root := t.TempDir()
+		m := &manifest.Manifest{PackageManager: "dnf", Image: "localhost/remora:latest"}
+		check := makeCheck(map[string]meta{
+			"/":                     {0, os.ModeDir | 0o755},
+			"/usr":                  {0, os.ModeDir | 0o755},
+			"/usr/local":            {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin":        {0, os.ModeDir | os.ModeSetgid | 0o775},
+			"/usr/local/bin/remora": {0, 0o755},
+		})
+		reloaded := false
+		if err := Reconcile(dir, m, false, true, root, "/usr/local/bin/remora", check, func() error {
+			reloaded = true
+			return nil
+		}); err != nil {
+			t.Fatalf("Reconcile with root:staff 2775 dir failed: %v", err)
+		}
+		if !reloaded {
+			t.Error("expected reload after writing units")
+		}
+		got, err := os.ReadFile(filepath.Join(root, factory.QuadletPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := factory.Quadlet(m, dir, "/usr/local/bin/remora"); string(got) != want {
+			t.Errorf("quadlet mismatch:\n got %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("isolated dir without installed units leaves unprivileged generate working", func(t *testing.T) {
+		dir := setupDir(t)
+		root := t.TempDir()
+		m := &manifest.Manifest{PackageManager: "dnf"}
+		check := makeCheck(map[string]meta{
+			"/":                  {0, os.ModeDir | 0o755},
+			"/home":              {0, os.ModeDir | 0o755},
+			"/home/alice":        {1000, os.ModeDir | 0o755},
+			"/home/alice/remora": {1000, 0o755},
+		})
+		if err := Reconcile(dir, m, false, false, root, "/home/alice/remora", check, func() error {
+			t.Fatal("reload must not run when no units are installed")
+			return nil
+		}); err != nil {
+			t.Fatalf("Reconcile with isolated dir and no units = %v, want nil", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, factory.QuadletPath)); !os.IsNotExist(err) {
+			t.Errorf("quadlet should not be created: %v", err)
+		}
+	})
+}
+
+func TestReconcileErrorsNameFailingPhase(t *testing.T) {
+	t.Run("resolving base image", func(t *testing.T) {
+		t.Setenv("PATH", "/nonexistent-dir")
+		err := Reconcile(t.TempDir(), &manifest.Manifest{}, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "resolving base image") {
+			t.Fatalf("err = %v, want resolving base image phase", err)
+		}
+	})
+
+	t.Run("detecting package manager", func(t *testing.T) {
+		putOnPath(t, "podman", "#!/bin/sh\nexit 1\n")
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc"}
+		err := Reconcile(t.TempDir(), m, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "detecting package manager") {
+			t.Fatalf("err = %v, want detecting package manager phase", err)
+		}
+	})
+
+	t.Run("generating build context", func(t *testing.T) {
+		dir := t.TempDir()
+		// A pre-existing file at build_files prevents MkdirAll from creating the context dir.
+		if err := os.WriteFile(filepath.Join(dir, "build_files"), []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m := &manifest.Manifest{
+			Base:           "docker.io/library/debian@sha256:abc",
+			PackageManager: "apt",
+		}
+		err := Reconcile(dir, m, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "generating build context") {
+			t.Fatalf("err = %v, want generating build context phase", err)
+		}
+	})
+
+	t.Run("reconciling systemd units", func(t *testing.T) {
+		dir := t.TempDir()
+		root := t.TempDir()
+		m := &manifest.Manifest{
+			Base:           "docker.io/library/debian@sha256:abc",
+			PackageManager: "apt",
+		}
+		err := Reconcile(dir, m, false, true, root, "/usr/bin/remora", func(string) error { return nil }, func() error {
+			return errors.New("boom")
+		})
+		if err == nil || !strings.Contains(err.Error(), "reconciling systemd units") {
+			t.Fatalf("err = %v, want reconciling systemd units phase", err)
+		}
+	})
+}
+
+func TestUpgradeAndRebaseErrorsNameFailingPhase(t *testing.T) {
+	putOnPath(t, "skopeo", "#!/bin/sh\nexit 1\n")
+	dir := t.TempDir()
+	const pin = "quay.io/fedora/fedora-bootc@sha256:old"
+	if err := manifest.SaveBase(dir, pin); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := UpgradeBase(dir, &manifest.Manifest{}); err == nil || !strings.Contains(err.Error(), "checking latest base digest") {
+		t.Fatalf("UpgradeBase err = %v, want checking latest base digest phase", err)
+	}
+	if _, err := RebaseBase(dir, &manifest.Manifest{}, "docker.io/library/debian:13"); err == nil || !strings.Contains(err.Error(), "pinning rebase target") {
+		t.Fatalf("RebaseBase err = %v, want pinning rebase target phase", err)
+	}
+}
+
+func TestApplyPlanErrorNamesFailingPhase(t *testing.T) {
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
+	putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
+	if _, err := ApplyPlan(t.TempDir(), &manifest.Manifest{}); err == nil || !strings.Contains(err.Error(), "inspecting bootc deployment") {
+		t.Fatalf("ApplyPlan err = %v, want inspecting bootc deployment phase", err)
+	}
+}
+
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	return &buf
+}
+
+func TestBuildplanFailuresEmitSlogErrorCategories(t *testing.T) {
+	t.Run("reconcile base resolve failure", func(t *testing.T) {
+		t.Setenv("PATH", "/nonexistent-dir")
+		buf := captureSlog(t)
+		_ = Reconcile(t.TempDir(), &manifest.Manifest{}, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		out := buf.String()
+		if !strings.Contains(out, "phase=reconcile") || !strings.Contains(out, "error_category=base_resolve_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("reconcile pm detect failure", func(t *testing.T) {
+		putOnPath(t, "podman", "#!/bin/sh\nexit 1\n")
+		buf := captureSlog(t)
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc"}
+		_ = Reconcile(t.TempDir(), m, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		out := buf.String()
+		if !strings.Contains(out, "phase=pm.resolve") || !strings.Contains(out, "error_category=pm_detect_error") ||
+			!strings.Contains(out, "phase=reconcile") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("reconcile context generate failure", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "build_files"), []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc", PackageManager: "apt"}
+		_ = Reconcile(dir, m, false, false, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error { return nil })
+		out := buf.String()
+		if !strings.Contains(out, "phase=reconcile") || !strings.Contains(out, "error_category=context_generate_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("reconcile units failure", func(t *testing.T) {
+		buf := captureSlog(t)
+		m := &manifest.Manifest{Base: "docker.io/library/debian@sha256:abc", PackageManager: "apt"}
+		_ = Reconcile(t.TempDir(), m, false, true, t.TempDir(), "/usr/bin/remora", func(string) error { return nil }, func() error {
+			return errors.New("boom")
+		})
+		out := buf.String()
+		if !strings.Contains(out, "phase=reconcile") || !strings.Contains(out, "error_category=systemd_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("upgrade and rebase registry failure", func(t *testing.T) {
+		putOnPath(t, "skopeo", "#!/bin/sh\nexit 1\n")
+		dir := t.TempDir()
+		if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:old"); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		_, _, _ = UpgradeBase(dir, &manifest.Manifest{})
+		if !strings.Contains(buf.String(), "phase=base.upgrade") || !strings.Contains(buf.String(), "error_category=registry_error") {
+			t.Errorf("UpgradeBase slog output = %q", buf.String())
+		}
+		buf.Reset()
+		_, _ = RebaseBase(dir, &manifest.Manifest{}, "docker.io/library/debian:13")
+		if !strings.Contains(buf.String(), "phase=base.rebase") || !strings.Contains(buf.String(), "error_category=registry_error") {
+			t.Errorf("RebaseBase slog output = %q", buf.String())
+		}
+	})
+
+	t.Run("apply plan image missing and bootc error", func(t *testing.T) {
+		putOnPath(t, "podman", "#!/bin/sh\nexit 125\n")
+		buf := captureSlog(t)
+		_, _ = ApplyPlan(t.TempDir(), &manifest.Manifest{})
+		if !strings.Contains(buf.String(), "phase=apply.plan") || !strings.Contains(buf.String(), "error_category=image_missing") {
+			t.Errorf("ApplyPlan missing image slog output = %q", buf.String())
+		}
+
+		putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
+		putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
+		buf.Reset()
+		_, _ = ApplyPlan(t.TempDir(), &manifest.Manifest{})
+		if !strings.Contains(buf.String(), "phase=apply.plan") || !strings.Contains(buf.String(), "error_category=bootc_error") {
+			t.Errorf("ApplyPlan bootc failure slog output = %q", buf.String())
+		}
+	})
 }

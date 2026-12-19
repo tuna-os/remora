@@ -9,7 +9,10 @@ package buildplan
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
+	"sort"
+	"time"
 
 	"github.com/tuna-os/remora/internal/bootc"
 	"github.com/tuna-os/remora/internal/factory"
@@ -19,36 +22,76 @@ import (
 	"github.com/tuna-os/remora/internal/resolve"
 )
 
+func logPhaseError(phase, category string, start time.Time, err error, attrs ...any) {
+	args := []any{
+		"phase", phase,
+		"error_category", category,
+		"duration_ms", time.Since(start).Milliseconds(),
+		"err", err,
+	}
+	args = append(args, attrs...)
+	slog.Debug("buildplan phase failed", args...)
+}
+
 // ResolveBase returns the digest-pinned base that remora should build from.
 func ResolveBase(dir string, m *manifest.Manifest) (string, error) {
+	start := time.Now()
 	want := m.Base
 	if pinned := manifest.LoadBase(dir); pinned != "" {
 		name, _, _ := registry.SplitDigest(pinned)
 		if want == "" || name == want || pinned == want {
+			slog.Debug("resolved base image",
+				"phase", "base.resolve",
+				"source", "pin",
+				"base", pinned,
+				"duration_ms", time.Since(start).Milliseconds(),
+			)
 			return pinned, nil
 		}
 	}
 	if want == "" {
 		ref, digest, err := bootc.BootedImageDigest()
 		if err != nil {
-			return "", err
+			logPhaseError("base.resolve", "base_resolve_error", start, err)
+			return "", fmt.Errorf("resolving booted base image: %w", err)
 		}
 		if digest != "" {
 			ref += "@" + digest
 		}
 		if err := manifest.SaveBase(dir, ref); err != nil {
+			logPhaseError("base.resolve", "state_write_error", start, err)
 			return "", err
 		}
+		slog.Debug("resolved base image",
+			"phase", "base.resolve",
+			"source", "booted",
+			"base", ref,
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return ref, nil
 	}
 	pinned, err := registry.PinBase(want)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "remora: could not pin %s to a digest (%v); building from the unpinned ref\n", want, err)
+		slog.Debug("base pinning failed; falling back to unpinned ref",
+			"phase", "base.resolve",
+			"base", want,
+			"error_category", "registry_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
 		return want, nil
 	}
 	if err := manifest.SaveBase(dir, pinned); err != nil {
+		logPhaseError("base.resolve", "state_write_error", start, err)
 		return "", err
 	}
+	slog.Debug("resolved base image",
+		"phase", "base.resolve",
+		"source", "registry",
+		"base", pinned,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return pinned, nil
 }
 
@@ -58,18 +101,21 @@ func ResolveBase(dir string, m *manifest.Manifest) (string, error) {
 // base.previous naming the last distinct base. If a rollback hold is active, an
 // unreadable hold fails closed and a held base digest is not re-entered.
 func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err error) {
+	start := time.Now()
 	hold, err := manifest.LoadHold(dir)
 	if err != nil {
 		return "", "", fmt.Errorf("reading rollback hold: %w (run `remora rollback --clear` to clear malformed hold state)", err)
 	}
 	old, err = ResolveBase(dir, m)
 	if err != nil {
-		return "", "", err
+		logPhaseError("base.upgrade", "base_resolve_error", start, err)
+		return "", "", fmt.Errorf("resolving current base: %w", err)
 	}
 	name, _, _ := registry.SplitDigest(old)
 	digest, err := registry.LatestDigest(name)
 	if err != nil {
-		return "", "", err
+		logPhaseError("base.upgrade", "registry_error", start, err, "image", name)
+		return "", "", fmt.Errorf("checking latest base digest: %w", err)
 	}
 	updated = name + "@" + digest
 	if updated != old {
@@ -77,9 +123,17 @@ func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err err
 			return "", "", fmt.Errorf("base %s is held by an active rollback (run `remora rollback --clear` to lift)", updated)
 		}
 		if err := manifest.SaveBase(dir, updated); err != nil {
-			return "", "", err
+			logPhaseError("base.upgrade", "state_write_error", start, err)
+			return "", "", fmt.Errorf("updating base pin: %w", err)
 		}
 	}
+	slog.Debug("checked base upgrade",
+		"phase", "base.upgrade",
+		"changed", updated != old,
+		"old", old,
+		"updated", updated,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return old, updated, nil
 }
 
@@ -88,17 +142,27 @@ func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err err
 // that fails. The manifest records the image name, never the digest, so a
 // later upgrade can move the pin; the pin file records the digest.
 func RebaseBase(dir string, m *manifest.Manifest, imageRef string) (string, error) {
+	start := time.Now()
 	pinned, err := registry.PinBase(imageRef)
 	if err != nil {
-		return "", err
+		logPhaseError("base.rebase", "registry_error", start, err, "image", imageRef)
+		return "", fmt.Errorf("pinning rebase target %s: %w", imageRef, err)
 	}
 	m.Base, _, _ = registry.SplitDigest(pinned)
 	if err := m.Save(dir); err != nil {
-		return "", err
+		logPhaseError("base.rebase", "manifest_write_error", start, err)
+		return "", fmt.Errorf("saving manifest for rebase: %w", err)
 	}
 	if err := manifest.SaveBase(dir, pinned); err != nil {
-		return "", err
+		logPhaseError("base.rebase", "state_write_error", start, err)
+		return "", fmt.Errorf("saving base pin for rebase: %w", err)
 	}
+	slog.Debug("rebased base image",
+		"phase", "base.rebase",
+		"base", m.Base,
+		"pinned", pinned,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return pinned, nil
 }
 
@@ -120,24 +184,30 @@ type ApplyDecision struct {
 // deployment (Noop), or when an active rollback hold or queued bootc rollback
 // rejects the build (Held). Unreadable or malformed hold state fails closed.
 func ApplyPlan(dir string, m *manifest.Manifest) (ApplyDecision, error) {
+	start := time.Now()
 	tag := m.ImageTag()
 	digest, err := registry.LocalDigest(tag)
 	if err != nil {
-		return ApplyDecision{}, err
+		logPhaseError("apply.plan", "registry_error", start, err, "tag", tag)
+		return ApplyDecision{}, fmt.Errorf("checking local image %s: %w", tag, err)
 	}
 	if digest == "" {
-		return ApplyDecision{}, fmt.Errorf("no local image %s — run `remora build` first", tag)
+		err = fmt.Errorf("no local image %s — run `remora build` first", tag)
+		logPhaseError("apply.plan", "image_missing", start, err, "tag", tag)
+		return ApplyDecision{}, err
 	}
 	ref := tag + "@" + digest
 
 	hold, err := manifest.LoadHold(dir)
 	if err != nil {
+		logPhaseError("apply.plan", "hold_error", start, err, "tag", tag)
 		return ApplyDecision{}, fmt.Errorf("reading rollback hold: %w (run `remora rollback --clear` to clear malformed hold state)", err)
 	}
 
 	status, err := bootc.GetStatus()
 	if err != nil {
-		return ApplyDecision{}, err
+		logPhaseError("apply.plan", "bootc_error", start, err, "tag", tag)
+		return ApplyDecision{}, fmt.Errorf("inspecting bootc deployment: %w", err)
 	}
 	if status.RollbackQueued {
 		return ApplyDecision{
@@ -175,6 +245,12 @@ func ApplyPlan(dir string, m *manifest.Manifest) (ApplyDecision, error) {
 			clearHold = true
 		}
 	}
+	slog.Debug("evaluated apply plan",
+		"phase", "apply.plan",
+		"tag", tag,
+		"noop", noop,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return ApplyDecision{
 		Ref:       ref,
 		Noop:      noop,
@@ -284,31 +360,62 @@ func restoreHold(dir string, hadPrevious bool, prevBytes []byte) {
 
 // ResolvePM selects the package manager belonging to the selected base image.
 func ResolvePM(m *manifest.Manifest, base string) (string, error) {
+	start := time.Now()
 	if m.PackageManager != "" {
+		slog.Debug("resolved package manager",
+			"phase", "pm.resolve",
+			"pm", m.PackageManager,
+			"source", "manifest",
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
 		return m.PackageManager, nil
 	}
 	if m.Base == "" {
-		return host.DetectPM()
+		pm, err := host.DetectPM()
+		if err != nil {
+			logPhaseError("pm.resolve", "pm_detect_error", start, err, "source", "host")
+			return "", fmt.Errorf("detecting host package manager: %w", err)
+		}
+		slog.Debug("resolved package manager",
+			"phase", "pm.resolve",
+			"pm", pm,
+			"source", "host",
+			"duration_ms", time.Since(start).Milliseconds(),
+		)
+		return pm, nil
 	}
 	pm, err := host.DetectPMInImage(base)
 	if err != nil {
+		logPhaseError("pm.resolve", "pm_detect_error", start, err, "source", "image")
 		return "", fmt.Errorf("%w; set package_manager in remora.yaml", err)
 	}
+	slog.Debug("resolved package manager",
+		"phase", "pm.resolve",
+		"pm", pm,
+		"source", "image",
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return pm, nil
 }
 
 // Reconcile resolves the build inputs and rewrites the complete generated
 // state: build context, quadlet, and timer. installUnits creates runtime units
-// during initialization; later reconciliations update installed units. The
+// during initialization; later reconciliations update installed units that
+// build from dir, and leave the units of another state directory alone. The
 // default state directory always restores missing units on a managed host.
-func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, root, exe string, reload func() error) error {
+// checkExe validates the executable path recorded in the quadlet before any
+// unit is written (nil uses factory.CheckExecutable).
+func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, root, exe string, checkExe func(string) error, reload func() error) error {
+	start := time.Now()
 	base, err := ResolveBase(dir, m)
 	if err != nil {
-		return err
+		logPhaseError("reconcile", "base_resolve_error", start, err, "dir", dir)
+		return fmt.Errorf("resolving base image: %w", err)
 	}
 	pm, err := ResolvePM(m, base)
 	if err != nil {
-		return err
+		logPhaseError("reconcile", "pm_detect_error", start, err, "dir", dir)
+		return fmt.Errorf("detecting package manager: %w", err)
 	}
 	lock := ""
 	if wantLock {
@@ -317,7 +424,8 @@ func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, ro
 		fmt.Fprintf(os.Stderr, "remora: could not remove a stale %s: %v\n", resolve.LockFile, err)
 	}
 	if err := factory.WriteContext(dir, m, base, pm, lock); err != nil {
-		return err
+		logPhaseError("reconcile", "context_generate_error", start, err, "dir", dir, "pm", pm)
+		return fmt.Errorf("generating build context: %w", err)
 	}
 	how := "spec list"
 	if lock != "" {
@@ -326,35 +434,135 @@ func Reconcile(dir string, m *manifest.Manifest, wantLock, installUnits bool, ro
 	fmt.Printf("generated %s/Containerfile (base=%s, pm=%s, %d packages, %s)\n",
 		dir, base, pm, len(m.Packages), how)
 	if installUnits || dir == manifest.DefaultDir {
-		return factory.InstallUnits(m, dir, root, exe, reload)
+		err = factory.InstallUnits(m, dir, root, exe, checkExe, reload)
+	} else {
+		err = factory.UpdateUnits(m, dir, root, exe, checkExe, reload)
 	}
-	return factory.UpdateUnits(m, dir, root, exe, reload)
+	if err != nil {
+		logPhaseError("reconcile", "systemd_error", start, err, "dir", dir, "pm", pm)
+		return fmt.Errorf("reconciling systemd units: %w", err)
+	}
+	slog.Debug("reconciled build state",
+		"phase", "reconcile",
+		"dir", dir,
+		"pm", pm,
+		"lockfile", lock != "",
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
 }
 
 // ResolveLock creates a fresh lockfile or clears stale lock state on fallback.
 func ResolveLock(dir string, m *manifest.Manifest, base, pm string) string {
-	fallback := func(format string, args ...any) string {
+	start := time.Now()
+	fallback := func(status, category string, err error, format string, args ...any) string {
 		if format != "" {
 			fmt.Fprintf(os.Stderr, "remora: "+format+"\n", args...)
 		}
-		if err := resolve.Clear(dir); err != nil {
-			fmt.Fprintf(os.Stderr, "remora: could not remove a stale %s: %v\n", resolve.LockFile, err)
+		if clearErr := resolve.Clear(dir); clearErr != nil {
+			fmt.Fprintf(os.Stderr, "remora: could not remove a stale %s: %v\n", resolve.LockFile, clearErr)
 		}
+		attrs := []any{
+			"phase", "lock.resolve",
+			"pm", pm,
+			"status", status,
+			"duration_ms", time.Since(start).Milliseconds(),
+		}
+		if category != "" {
+			attrs = append(attrs, "error_category", category)
+		}
+		if err != nil {
+			attrs = append(attrs, "err", err)
+		}
+		slog.Debug("skipped lockfile resolution", attrs...)
 		return ""
 	}
 
 	if len(m.Packages) == 0 || (m.Lockfile != nil && !*m.Lockfile) {
-		return fallback("")
+		return fallback("disabled", "", nil, "")
 	}
 	r, ok := resolve.For(pm)
 	if !ok {
-		return fallback("")
+		return fallback("unsupported", "", nil, "")
 	}
 	if !r.Available(base) {
-		return fallback("%s is unavailable in %s; installing from the package list instead", r.Name(), base)
+		return fallback("unavailable", "", nil, "%s is unavailable in %s; installing from the package list instead", r.Name(), base)
 	}
 	if err := r.Resolve(base, dir, m.Packages); err != nil {
-		return fallback("%s failed (%v); installing from the package list instead", r.Name(), err)
+		return fallback("error", "lock_resolve_error", err, "%s failed (%v); installing from the package list instead", r.Name(), err)
 	}
+	slog.Debug("resolved lockfile",
+		"phase", "lock.resolve",
+		"pm", pm,
+		"status", "ok",
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return resolve.LockFile
+}
+
+// ResolveNixpkgs returns the current nixpkgs rev and the head of nix.branch.
+// It writes nothing.
+func ResolveNixpkgs(m *manifest.Manifest) (old, updated string, err error) {
+	_, _, old, err = resolve.ParseNixpkgsPin(m.Nix.Nixpkgs)
+	if err != nil {
+		return "", "", err
+	}
+	updated, err = resolve.LatestNixpkgsRev(m.Nix.Nixpkgs, m.Nix.BranchOrDefault())
+	return old, updated, err
+}
+
+// SaveNixpkgs rewrites nix.nixpkgs to the same repo at rev and saves the manifest.
+func SaveNixpkgs(dir string, m *manifest.Manifest, rev string) error {
+	owner, repo, _, err := resolve.ParseNixpkgsPin(m.Nix.Nixpkgs)
+	if err != nil {
+		return err
+	}
+	m.Nix.Nixpkgs = "github:" + owner + "/" + repo + "/" + rev
+	return m.Save(dir)
+}
+
+// NixInputUpdate is one extra flake input that moved (or not) on upgrade.
+type NixInputUpdate struct {
+	Name, Old, New string
+}
+
+// ResolveNixInputs resolves the branch head of every input that names a
+// branch, in name order. Inputs without a branch are left alone. It writes nothing.
+func ResolveNixInputs(m *manifest.Manifest) ([]NixInputUpdate, error) {
+	names := make([]string, 0, len(m.Nix.Inputs))
+	for name, in := range m.Nix.Inputs {
+		if in.Branch != "" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	var out []NixInputUpdate
+	for _, name := range names {
+		in := m.Nix.Inputs[name]
+		_, _, old, err := resolve.ParseNixpkgsPin(in.URL)
+		if err != nil {
+			return nil, fmt.Errorf("nix input %s: %w", name, err)
+		}
+		updated, err := resolve.LatestNixpkgsRev(in.URL, in.Branch)
+		if err != nil {
+			return nil, fmt.Errorf("nix input %s: %w", name, err)
+		}
+		out = append(out, NixInputUpdate{name, old, updated})
+	}
+	return out, nil
+}
+
+// SaveNixInputs rewrites each changed input's pin to the same repo at its new
+// rev and saves the manifest once.
+func SaveNixInputs(dir string, m *manifest.Manifest, ups []NixInputUpdate) error {
+	for _, u := range ups {
+		in := m.Nix.Inputs[u.Name]
+		owner, repo, _, err := resolve.ParseNixpkgsPin(in.URL)
+		if err != nil {
+			return err
+		}
+		in.URL = "github:" + owner + "/" + repo + "/" + u.New
+		m.Nix.Inputs[u.Name] = in
+	}
+	return m.Save(dir)
 }

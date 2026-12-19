@@ -153,6 +153,14 @@ func TestBuildBootcSwitchArgs(t *testing.T) {
 	}
 }
 
+func TestBootcSwitchErrorNamesPhase(t *testing.T) {
+	putOnPath(t, "bootc", "#!/bin/sh\nexit 1\n")
+	err := BootcSwitch("localhost/remora:latest@sha256:abc", false, "")
+	if err == nil || !strings.Contains(err.Error(), "bootc switch") {
+		t.Fatalf("BootcSwitch err = %v, want bootc switch phase", err)
+	}
+}
+
 func putOnPath(t *testing.T, name, script string) string {
 	t.Helper()
 	binDir := t.TempDir()
