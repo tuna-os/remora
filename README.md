@@ -383,7 +383,9 @@ deployment boots, without telling remora which build failed. Use
 persistent hold (`/var/lib/remora/rollback.json`) against the rejected
 derived and base digests. While that hold is active, scheduled timer and uupd
 rebuilds will not re-apply the rejected build or walk back onto the held base
-digest until the base or manifest inputs change or you clear it with
+digest. The hold is lifted automatically once `remora upgrade` finds the
+registry serving a different base digest (switching to a new build alone does
+not lift it), or you can clear it with
 `sudo remora rollback --clear` (inspect with `remora status` or
 `remora rollback --status`). See
 [runbooks/rollback-a-bad-remora-build.md](runbooks/rollback-a-bad-remora-build.md)

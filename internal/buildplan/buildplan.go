@@ -118,6 +118,13 @@ func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err err
 		return "", "", fmt.Errorf("checking latest base digest: %w", err)
 	}
 	updated = name + "@" + digest
+	if hold != nil && hold.Base != "" && updated != hold.Base {
+		// The registry no longer serves the rejected base: lift the hold.
+		if _, err := manifest.ClearHold(dir); err != nil {
+			return "", "", fmt.Errorf("clearing rollback hold: %w", err)
+		}
+		hold = nil
+	}
 	if updated != old {
 		if hold != nil && hold.Base != "" && updated == hold.Base {
 			return "", "", fmt.Errorf("base %s is held by an active rollback (run `remora rollback --clear` to lift)", updated)
@@ -237,10 +244,13 @@ func ApplyPlan(dir string, m *manifest.Manifest) (ApplyDecision, error) {
 	noop := current != "" && current == digest
 	clearHold := false
 	if hold != nil {
-		if !noop {
-			// Switching to a distinct, non-rejected build overtakes the hold.
+		if !noop && hold.Base == "" {
+			// Switching to a distinct, non-rejected build overtakes a hold
+			// that protects no base pin. A hold with a base stays until the
+			// registry serves a different base (see UpgradeBase), so a
+			// switch alone cannot let `upgrade` re-pin the rejected base.
 			clearHold = true
-		} else if hold.Base != "" && currentBase == hold.Base && hold.ManifestDigest != "" && currentInputs != hold.ManifestDigest {
+		} else if noop && hold.Base != "" && currentBase == hold.Base && hold.ManifestDigest != "" && currentInputs != hold.ManifestDigest {
 			// Manifest inputs changed on the same base and matched the already-booted deployment.
 			clearHold = true
 		}
@@ -283,6 +293,9 @@ func Rollback(dir string, m *manifest.Manifest) (RollbackResult, error) {
 	rejectedDigest, runBootcRollback, err := planRollbackTarget(status, localDigest)
 	if err != nil {
 		return RollbackResult{}, err
+	}
+	if existing != nil && runBootcRollback {
+		return RollbackResult{}, fmt.Errorf("a rollback hold already exists for %s and no rollback is queued; refusing to roll back onto it (run `remora rollback --clear` to lift the hold first)", existing.DerivedDigest)
 	}
 
 	inputsDigest, err := manifest.InputsDigest(dir, m)

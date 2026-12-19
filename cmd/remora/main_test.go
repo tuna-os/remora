@@ -295,7 +295,8 @@ func TestCmdApplyHoldAndClearOrdering(t *testing.T) {
 		t.Fatalf("hold removed despite failed switch: (%+v, %v)", hold, err)
 	}
 
-	// Once bootc switch succeeds, the hold is cleared.
+	// Once bootc switch succeeds the hold stays: it still protects the base pin
+	// until `remora upgrade` sees the registry serve a different base.
 	putOnPath(t, "bootc", "#!/bin/sh\n"+
 		"if [ \"$1\" = \"status\" ]; then\n"+
 		"  echo '{\"status\":{\"booted\":{\"image\":{\"image\":{\"image\":\"localhost/remora:latest\"},\"imageDigest\":\"sha256:good\"}}}}'\n"+
@@ -305,8 +306,8 @@ func TestCmdApplyHoldAndClearOrdering(t *testing.T) {
 	if err := cmdApply(dir, false, ""); err != nil {
 		t.Fatalf("cmdApply on new image: %v", err)
 	}
-	if hold, err := manifest.LoadHold(dir); err != nil || hold != nil {
-		t.Fatalf("hold survived successful switch: (%+v, %v)", hold, err)
+	if hold, err := manifest.LoadHold(dir); err != nil || hold == nil {
+		t.Fatalf("base-protecting hold dropped by a switch: (%+v, %v)", hold, err)
 	}
 }
 

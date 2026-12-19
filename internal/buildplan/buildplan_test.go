@@ -644,8 +644,72 @@ func TestApplyPlanHoldsRejectedDerivedAndBaseIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyPlan: %v", err)
 	}
-	if plan.Held || plan.Noop || !plan.ClearHold {
-		t.Errorf("expected switch with ClearHold=true, got %+v", plan)
+	if plan.Held || plan.Noop || plan.ClearHold {
+		t.Errorf("expected switch that keeps the base-protecting hold, got %+v", plan)
+	}
+}
+
+func TestApplyPlanSwitchKeepsBaseHold(t *testing.T) {
+	dir := t.TempDir()
+	const baseName = "quay.io/fedora/fedora-bootc"
+	const goodBase = baseName + "@sha256:goodbase"
+	const badBase = baseName + "@sha256:badbase"
+	m := &manifest.Manifest{Base: baseName, Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, goodBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, badBase); err != nil {
+		t.Fatal(err)
+	}
+	bootcStatusFull(t, "", "sha256:baddrived", "sha256:goodderived", false, "")
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:baddrived\n")
+	if _, err := Rollback(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RebaseBase(dir, m, goodBase); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rebuild on the good base is not byte-identical to the booted digest.
+	bootcStatusFull(t, "", "sha256:goodderived", "sha256:baddrived", false, "")
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:rebuiltgood\n")
+	plan, err := ApplyPlan(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Held || plan.Noop || plan.ClearHold {
+		t.Fatalf("expected switch without ClearHold, got %+v", plan)
+	}
+
+	// The registry still serves the bad base: upgrade must refuse it.
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:badbase\n")
+	if _, _, err := UpgradeBase(dir, m); err == nil {
+		t.Fatal("UpgradeBase re-pinned the rejected base after a switch")
+	}
+	if h, _ := manifest.LoadHold(dir); h == nil {
+		t.Fatal("hold was dropped while the registry still serves the rejected base")
+	}
+}
+
+func TestRollbackRefusesWhenHoldExistsAndNoneQueued(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: "quay.io/fedora/fedora-bootc", Packages: []string{"htop"}}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc@sha256:badbase"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SaveHold(dir, manifest.HoldRecord{DerivedDigest: "sha256:baddrived"}); err != nil {
+		t.Fatal(err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:otherbuild\n")
+	bootcStatusFull(t, "", "sha256:goodderived", "sha256:baddrived", false, "")
+	if _, err := Rollback(dir, m); err == nil {
+		t.Fatal("Rollback ran bootc rollback despite an existing hold")
 	}
 }
 
@@ -869,8 +933,11 @@ func TestRollbackSurvivesScheduledRebuildAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyPlan on fixed build: %v", err)
 	}
-	if plan.Held || plan.Noop || !plan.ClearHold {
-		t.Fatalf("expected switch with ClearHold=true, got %+v", plan)
+	if plan.Held || plan.Noop || plan.ClearHold {
+		t.Fatalf("expected plain switch, got %+v", plan)
+	}
+	if h, _ := manifest.LoadHold(dir); h != nil {
+		t.Fatalf("UpgradeBase to a different base should lift the hold, still have %+v", h)
 	}
 }
 
