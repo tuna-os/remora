@@ -326,3 +326,19 @@ func TestContainerfileNoNixByDefault(t *testing.T) {
 		t.Errorf("heredocs = %d, want 3", n)
 	}
 }
+
+func TestContainerfileNixInputs(t *testing.T) {
+	m := nixManifest()
+	pin := "github:owner/repo/" + strings.Repeat("c", 40)
+	m.Nix.Packages = append(m.Nix.Packages, "extra#mytool")
+	m.Nix.Inputs = map[string]manifest.NixInput{"extra": {URL: pin}}
+	out, err := Containerfile(m, "quay.io/fedora/fedora-bootc:latest", "dnf", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{`"extra#mytool"`, `extra = let f = builtins.getFlake "` + pin + `"`, "COPY --from=nix-build /out/ /"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("missing %q", w)
+		}
+	}
+}

@@ -5,6 +5,8 @@ package manifest
 // the ImageTag/OnCalendar defaults.
 
 import (
+	"bytes"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,4 +88,83 @@ func TestValidateAcceptsEveryFamily(t *testing.T) {
 			t.Errorf("package_manager %q rejected: %v", f, err)
 		}
 	}
+}
+
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	return &buf
+}
+
+func TestLoadSaveAndSaveBaseEmitErrorCategories(t *testing.T) {
+	t.Run("load missing", func(t *testing.T) {
+		buf := captureSlog(t)
+		if _, err := Load(t.TempDir()); err == nil {
+			t.Fatal("Load missing = nil, want error")
+		}
+		out := buf.String()
+		if !strings.Contains(out, "phase=manifest.load") || !strings.Contains(out, "error_category=manifest_read_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("load malformed yaml", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "remora.yaml"), []byte("packages: [unclosed"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		if _, err := Load(dir); err == nil {
+			t.Fatal("Load malformed = nil, want error")
+		}
+		out := buf.String()
+		if !strings.Contains(out, "phase=manifest.load") || !strings.Contains(out, "error_category=manifest_parse_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("load validation error", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "remora.yaml"), []byte("packages:\n  - 'vim; rm -rf /'\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		if _, err := Load(dir); err == nil {
+			t.Fatal("Load invalid = nil, want error")
+		}
+		out := buf.String()
+		if !strings.Contains(out, "phase=manifest.load") || !strings.Contains(out, "error_category=manifest_validation_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("save validation error", func(t *testing.T) {
+		buf := captureSlog(t)
+		m := &Manifest{Packages: []string{"vim; rm -rf /"}}
+		if err := m.Save(t.TempDir()); err == nil {
+			t.Fatal("Save invalid = nil, want error")
+		}
+		out := buf.String()
+		if !strings.Contains(out, "phase=manifest.save") || !strings.Contains(out, "error_category=manifest_validation_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
+
+	t.Run("save base write error", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		if err := SaveBase(blocker, "quay.io/fedora/fedora-bootc@sha256:abc"); err == nil {
+			t.Fatal("SaveBase on file path = nil, want error")
+		}
+		out := buf.String()
+		if !strings.Contains(out, "phase=base.pin") || !strings.Contains(out, "error_category=state_write_error") {
+			t.Errorf("slog output = %q", out)
+		}
+	})
 }

@@ -4,15 +4,33 @@ package host
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // DetectPM picks the package manager for the running system. The booted
 // image is the base image, so inspecting the host is inspecting the base.
 func DetectPM() (string, error) {
-	return detectPM(osReleaseID(), binaryExists)
+	start := time.Now()
+	pm, err := detectPM(osReleaseID(), binaryExists)
+	if err != nil {
+		slog.Debug("host package manager detection failed",
+			"phase", "pm.detect",
+			"error_category", "pm_detect_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
+		return "", err
+	}
+	slog.Debug("detected host package manager",
+		"phase", "pm.detect",
+		"pm", pm,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return pm, nil
 }
 
 // detectPM prefers an actual package-manager binary over os-release
@@ -82,10 +100,30 @@ func UupdPresent() bool {
 
 // Systemctl runs systemctl with args, streaming output.
 func Systemctl(args ...string) error {
+	start := time.Now()
 	cmd := exec.Command("systemctl", args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	err := cmd.Run()
+	if err != nil {
+		slog.Debug("systemctl failed",
+			"phase", "systemd",
+			"args", strings.Join(args, " "),
+			"error_category", "systemd_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
+		if len(args) > 0 {
+			return fmt.Errorf("systemctl %s: %w", args[0], err)
+		}
+		return fmt.Errorf("systemctl: %w", err)
+	}
+	slog.Debug("ran systemctl",
+		"phase", "systemd",
+		"args", strings.Join(args, " "),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return nil
 }
 
 // imageProbe is the script run inside the base image. It reports the first
@@ -104,11 +142,36 @@ echo "id=${ID:-}"`
 // distribution at all, so asking the host would happily generate a
 // Containerfile that runs dnf inside an apt image.
 func DetectPMInImage(image string) (string, error) {
+	start := time.Now()
 	out, err := exec.Command("podman", "run", "--rm", "--entrypoint", "", image, "sh", "-c", imageProbe).Output()
 	if err != nil {
+		slog.Debug("image package manager probe failed",
+			"phase", "pm.probe",
+			"image", image,
+			"error_category", "pm_detect_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
 		return "", fmt.Errorf("probing %s for its package manager: %w", image, err)
 	}
-	return parseImageProbe(out)
+	pm, err := parseImageProbe(out)
+	if err != nil {
+		slog.Debug("image package manager probe unrecognized",
+			"phase", "pm.probe",
+			"image", image,
+			"error_category", "pm_detect_error",
+			"duration_ms", time.Since(start).Milliseconds(),
+			"err", err,
+		)
+		return "", err
+	}
+	slog.Debug("probed image package manager",
+		"phase", "pm.probe",
+		"image", image,
+		"pm", pm,
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	return pm, nil
 }
 
 // parseImageProbe turns imageProbe's output into a package-manager name.
