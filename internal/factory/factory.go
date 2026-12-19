@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/tuna-os/remora/internal/generate"
@@ -237,10 +238,141 @@ func DisableTriggers(root string, systemctl func(...string) error) error {
 	return nil
 }
 
+// supportedInstallCmd is shown when refusing an untrusted executable path.
+const supportedInstallCmd = "sudo install -m 0755 remora /usr/local/bin/remora"
+
+// PathStat reports the owning UID and mode of a filesystem path.
+type PathStat func(path string) (uid uint32, mode os.FileMode, err error)
+
+// CheckExecutable verifies that exe and every directory on the path from it up
+// to "/" are owned by root and not writable by others. Symlinks on the path and
+// the resolved target path are both checked so a root-owned link cannot hide an
+// untrusted ancestor.
+func CheckExecutable(exe string) error {
+	return checkExecutable(exe, osLstatInfo, osStatInfo, filepath.EvalSymlinks)
+}
+
+// CheckExecutableWith runs the executable ownership and permission check using
+// an injectable stat function so unit tests can exercise acceptance and refusal
+// without root privileges.
+func CheckExecutableWith(exe string, stat PathStat) error {
+	return checkExecutable(exe, nil, stat, nil)
+}
+
+func checkExecutable(exe string, lstat, stat PathStat, evalSymlinks func(string) (string, error)) error {
+	if exe == "" {
+		return untrustedExeError("(empty)", "", "executable path is empty")
+	}
+	if !filepath.IsAbs(exe) {
+		return untrustedExeError(exe, "", "must be an absolute path")
+	}
+	clean := filepath.Clean(exe)
+	if clean == "/" {
+		return untrustedExeError(exe, "", "must not be the root directory")
+	}
+	if err := checkPathChain(exe, clean, lstat, stat); err != nil {
+		return err
+	}
+	if evalSymlinks == nil {
+		return nil
+	}
+	resolved, err := evalSymlinks(clean)
+	if err != nil {
+		return untrustedExeError(exe, "", err.Error())
+	}
+	if resolved != clean {
+		return checkPathChain(exe, resolved, lstat, stat)
+	}
+	return nil
+}
+
+func checkPathChain(exe, chainPath string, lstat, stat PathStat) error {
+	for p := chainPath; ; p = filepath.Dir(p) {
+		if err := checkComponent(exe, p, p == chainPath, lstat, stat); err != nil {
+			return err
+		}
+		if p == "/" {
+			return nil
+		}
+	}
+}
+
+func checkComponent(exe, path string, isExe bool, lstat, stat PathStat) error {
+	checks := []struct {
+		fn      PathStat
+		isLstat bool
+	}{
+		{lstat, true},
+		{stat, false},
+	}
+	for _, c := range checks {
+		if c.fn == nil {
+			continue
+		}
+		uid, mode, err := c.fn(path)
+		if err != nil {
+			return untrustedExeError(exe, path, err.Error())
+		}
+		if uid != 0 {
+			return untrustedExeError(exe, path, fmt.Sprintf("not owned by root (uid %d)", uid))
+		}
+		// On Linux, symlinks carry mode 0777; check the link's ownership above
+		// and check the target's permissions via stat on the next iteration.
+		if c.isLstat && mode&os.ModeSymlink != 0 {
+			continue
+		}
+		if isExe && mode.IsDir() {
+			return untrustedExeError(exe, path, "is a directory")
+		}
+		if mode&0o002 != 0 {
+			return untrustedExeError(exe, path, fmt.Sprintf("writable by others (mode %04o)", mode.Perm()))
+		}
+		// The binary itself must never be group-writable. Directories may be:
+		// Debian creates /usr/local/bin as root:staff 2775, and the documented
+		// install target must stay accepted. This replaces the issue body's
+		// "not writable by group" for directories; it is recorded in the hive
+		// comment on issue #185 (issuecomment-7530441767), whose "Done when"
+		// requires a root:staff 2775 directory to be accepted.
+		if isExe && mode&0o020 != 0 {
+			return untrustedExeError(exe, path, fmt.Sprintf("writable by its group (mode %04o)", mode.Perm()))
+		}
+	}
+	return nil
+}
+
+func untrustedExeError(exe, component, reason string) error {
+	if component != "" && component != exe {
+		return fmt.Errorf("refusing to write unit for executable %s: %s is %s; install remora with: %s",
+			exe, component, reason, supportedInstallCmd)
+	}
+	return fmt.Errorf("refusing to write unit for executable %s: %s; install remora with: %s",
+		exe, reason, supportedInstallCmd)
+}
+
+func osLstatInfo(path string) (uint32, os.FileMode, error) {
+	return fileInfoOwnerAndMode(path, os.Lstat)
+}
+
+func osStatInfo(path string) (uint32, os.FileMode, error) {
+	return fileInfoOwnerAndMode(path, os.Stat)
+}
+
+func fileInfoOwnerAndMode(path string, statFn func(string) (os.FileInfo, error)) (uint32, os.FileMode, error) {
+	info, err := statFn(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, fmt.Errorf("cannot determine owner of %s", path)
+	}
+	return st.Uid, info.Mode(), nil
+}
+
 // UpdateUnits reconciles units only when remora runtime units are already
 // installed. This keeps generate usable with an isolated --dir while ensuring
 // an initialized host's units continue to follow its manifest.
-func UpdateUnits(m *manifest.Manifest, dir, root, exe string, reload func() error) error {
+func UpdateUnits(m *manifest.Manifest, dir, root, exe string, checkExe func(string) error, reload func() error) error {
 	installed, err := unitsInstalled(root)
 	if err != nil {
 		logFailure("units.reconcile", "systemd_error", err, "root", root)
@@ -250,7 +382,7 @@ func UpdateUnits(m *manifest.Manifest, dir, root, exe string, reload func() erro
 		slog.Debug("skipped unit reconciliation (not installed)", "phase", "units.reconcile", "root", root)
 		return nil
 	}
-	return InstallUnits(m, dir, root, exe, reload)
+	return InstallUnits(m, dir, root, exe, checkExe, reload)
 }
 
 func unitsInstalled(root string) (bool, error) {
@@ -265,9 +397,16 @@ func unitsInstalled(root string) (bool, error) {
 }
 
 // InstallUnits reconciles the quadlet and timer under root (root == "/" for
-// the real system; tests pass t.TempDir()). It only rewrites changed units and
-// reloads systemd when at least one unit changed.
-func InstallUnits(m *manifest.Manifest, dir, root, exe string, reload func() error) error {
+// the real system; tests pass t.TempDir()). It validates exe with checkExe
+// (defaulting to CheckExecutable when nil) before writing any unit, only
+// rewrites changed units, and reloads systemd when at least one unit changed.
+func InstallUnits(m *manifest.Manifest, dir, root, exe string, checkExe func(string) error, reload func() error) error {
+	if checkExe == nil {
+		checkExe = CheckExecutable
+	}
+	if err := checkExe(exe); err != nil {
+		return err
+	}
 	start := time.Now()
 	quadletPath := filepath.Join(root, QuadletPath)
 	timerPath := filepath.Join(root, TimerPath)
