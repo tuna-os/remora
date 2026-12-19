@@ -104,15 +104,49 @@ The "ship" half is done: v0.4.6 released, automated cutting, and a TunaOS pin. T
 | Goal | Owner | Tracking | Status |
 |------|-------|----------|--------|
 | Decoupled provider architecture & package-less base image support (sysext/confext backends) | tuna-os | #111 | 🟡 Phase 1 scope locked: experimental sysext output backend only |
-| Implement Phase 1 sysext output backend behind an experimental flag | tuna-os | #111; implementation *needs a tracker* | ⬜ Not started — #91 tracked only the roadmap entry |
+| Implement Phase 1 sysext output backend behind an experimental flag | tuna-os | #111; implementation *needs a tracker* | ⬜ Not started — prerequisite `package_manager: none` first; #91 tracked only the roadmap entry |
 | Build-verified support for a second package-manager family (APT focus), resolver included | tuna-os | *needs a tracker* (#56 closed as a duplicate) | ⬜ Not started |
 | Adoption: remora usage surfaces in an org adoption snapshot | tuna-os | *needs a tracker* | ⬜ Blocked on a decision |
 | Release-cadence + versioning policy documented | tuna-os | #21 | ✅ Done — CONTRIBUTING "Releases" |
 
-**Phase 1 scope lock (#111).** Phase 1 ships the sysext output backend only,
-behind an experimental flag. `systemd-confext` output and the full provider
-decoupling are deferred to later phases; this lock does not commit either to a
-quarter.
+**Phase 1 scope lock (#111).** Approved by the maintainer decision on #111
+(the `hanthor` comment, `hive-decider`). The scope follows
+[proposal 0001](docs/proposals/0001-bases-without-a-package-manager.md), with
+one naming note: "Phase 1" here is the first delivery slice, i.e. proposal
+phases 1 and 2 together.
+
+- **Prerequisite — `package_manager: none`** (proposal phase 1, about a day:
+  two guard clauses, a validation message, a CI fixture). It unblocks the sysext
+  backend, so it lands first and is not deferred. It is the groundwork for the
+  Q4 deliverable, not a separate goal.
+- **Q4 deliverable — the sysext output backend** (proposal phase 2), behind an
+  experimental flag. The proposal's wording ("phases 2 and 3 are independent,
+  sysext first for Dakota") already puts sysext ahead of `oci_copy`; the
+  decision confirms it.
+- **Deferred, no quarter committed:** `systemd-confext` output, full provider
+  decoupling, `oci_copy` (proposal phase 3), `flatpaks:` and the bst bridge
+  (phases 4-5), and offering sysext on the dnf bases.
+
+Decisions recorded for the experimental flag:
+
+- **Selection is explicit.** A manifest `backend: image | sysext` key with
+  `image` as the default. No silent switching between rebuilds. Detection-based
+  selection is deferred.
+- **"Experimental"** means the key is documented as unstable, may change or be
+  removed without a deprecation cycle, and is off unless set.
+
+**Risk surface (Phase 1).**
+
+| Area | Risk | Mitigation |
+|------|------|------------|
+| Testing | No build runs in CI (#55); every check is a grep over generated text | Do not merge the backend on reasoning alone: build twice and assert an identical exported-tree hash, plus a boot test (overlay + one file). Unit tests pin the backend decision in `internal/buildplan` |
+| Host prerequisites | podman presence on Dakota/Tromsø, and whether an unsigned directory extension merges (`systemd.image_policy`), are unverified | Verify both before merge (proposal "What must be verified") |
+| Backwards compatibility | The no-op rebuild invariant must hold; existing manifests must generate byte-identical output | `backend` defaults to `image`; existing generate tests and the CI shape greps stay unchanged and must pass |
+| Migration | A sysext is outside `bootc status` and `bootc rollback`; switching backend on a host leaves the other's state behind | Documented as experimental; no automatic migration. Switching back is manual until a migration path is designed |
+| Known limits | Kernel modules are not in the UKI initrd; Dakota is x86-64-v3 | Documented, not solved |
+
+Open item: a tracker for the implementation still has to be filed by a
+maintainer; the row above stays "needs a tracker" until then.
 
 ### Next Quarter (2027 Q1)
 
