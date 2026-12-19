@@ -105,10 +105,24 @@ sudo install -m 0755 "remora-linux-${arch}" /usr/local/bin/remora
 rm "remora-linux-${arch}" checksums.txt
 ```
 
-`checksums.txt` is served from the same place as the binary, so it proves the
-download was not corrupted in transit — it is not a signature and cannot tell
-a genuine release from a tampered one. Signed releases are tracked in
-[#19](https://github.com/tuna-os/remora/issues/19).
+`checksums.txt` alone proves only transit integrity — it is served from the
+same place as the binary. Release binaries (`remora-linux-amd64`,
+`remora-linux-arm64`) and `checksums.txt` also carry keyless GitHub artifact
+attestations (Sigstore build provenance) linking each file to this repository's
+release workflow.
+
+With the [GitHub CLI](https://cli.github.com/), verify provenance of the
+downloaded binary and `checksums.txt` before running `sudo install`:
+
+```bash
+gh attestation verify "remora-linux-${arch}" --repo tuna-os/remora
+gh attestation verify checksums.txt --repo tuna-os/remora
+```
+
+`--repo tuna-os/remora` sets the trust root so verification passes only for
+attestations signed with a short-lived Sigstore certificate tied to a workflow
+in `tuna-os/remora` and recorded in Sigstore's transparency log. Earlier
+releases without provenance metadata publish `checksums.txt` only.
 
 To build from source instead, install the Go version declared in `go.mod`,
 clone this repository, and run:
