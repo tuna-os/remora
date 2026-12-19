@@ -125,7 +125,7 @@ jobs:
           set -euo pipefail
           go build -o remora ./cmd/remora
           D=$(mktemp -d)
-          trap 'rm -rf "$D"' EXIT
+          trap 'sudo rm -rf "$D"' EXIT
           printf 'base: quay.io/fedora/fedora-bootc:latest\npackages: [htop]\n' > "$D/remora.yaml"
 
           # Pre-pull with retries: registry CDNs occasionally drop blobs mid-transfer.
