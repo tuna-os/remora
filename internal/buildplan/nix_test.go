@@ -36,3 +36,33 @@ func TestNixpkgsUpgrade(t *testing.T) {
 		t.Fatal(o, n, err)
 	}
 }
+
+func TestNixInputsUpgrade(t *testing.T) {
+	defer func(f func(...string) (string, error)) { resolve.NixLsRemote = f }(resolve.NixLsRemote)
+	newRev := strings.Repeat("d", 40)
+	resolve.NixLsRemote = func(a ...string) (string, error) { return newRev + "\t" + a[1] + "\n", nil }
+	old := strings.Repeat("b", 40)
+	m := &manifest.Manifest{Nix: &manifest.Nix{
+		Nixpkgs:  "github:NixOS/nixpkgs/" + strings.Repeat("a", 40),
+		Packages: []string{"x#tool"},
+		Inputs: map[string]manifest.NixInput{
+			"x":      {URL: "github:o/r/" + old, Branch: "main"},
+			"pinned": {URL: "github:o/p/" + old},
+		},
+	}}
+	ups, err := ResolveNixInputs(m)
+	if err != nil || len(ups) != 1 || ups[0].Name != "x" || ups[0].Old != old || ups[0].New != newRev {
+		t.Fatal(ups, err)
+	}
+	dir := t.TempDir()
+	if err := SaveNixInputs(dir, m, ups); err != nil {
+		t.Fatal(err)
+	}
+	got, err := manifest.Load(dir)
+	if err != nil || got.Nix.Inputs["x"].URL != "github:o/r/"+newRev || got.Nix.Inputs["pinned"].URL != "github:o/p/"+old {
+		t.Fatal(got, err)
+	}
+	if ups, _ = ResolveNixInputs(got); ups[0].Old != ups[0].New {
+		t.Fatal("expected no-op", ups)
+	}
+}

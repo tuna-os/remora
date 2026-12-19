@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/tuna-os/remora/internal/bootc"
@@ -348,5 +349,51 @@ func SaveNixpkgs(dir string, m *manifest.Manifest, rev string) error {
 		return err
 	}
 	m.Nix.Nixpkgs = "github:" + owner + "/" + repo + "/" + rev
+	return m.Save(dir)
+}
+
+// NixInputUpdate is one extra flake input that moved (or not) on upgrade.
+type NixInputUpdate struct {
+	Name, Old, New string
+}
+
+// ResolveNixInputs resolves the branch head of every input that names a
+// branch, in name order. Inputs without a branch are left alone. It writes nothing.
+func ResolveNixInputs(m *manifest.Manifest) ([]NixInputUpdate, error) {
+	names := make([]string, 0, len(m.Nix.Inputs))
+	for name, in := range m.Nix.Inputs {
+		if in.Branch != "" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	var out []NixInputUpdate
+	for _, name := range names {
+		in := m.Nix.Inputs[name]
+		_, _, old, err := resolve.ParseNixpkgsPin(in.URL)
+		if err != nil {
+			return nil, fmt.Errorf("nix input %s: %w", name, err)
+		}
+		updated, err := resolve.LatestNixpkgsRev(in.URL, in.Branch)
+		if err != nil {
+			return nil, fmt.Errorf("nix input %s: %w", name, err)
+		}
+		out = append(out, NixInputUpdate{name, old, updated})
+	}
+	return out, nil
+}
+
+// SaveNixInputs rewrites each changed input's pin to the same repo at its new
+// rev and saves the manifest once.
+func SaveNixInputs(dir string, m *manifest.Manifest, ups []NixInputUpdate) error {
+	for _, u := range ups {
+		in := m.Nix.Inputs[u.Name]
+		owner, repo, _, err := resolve.ParseNixpkgsPin(in.URL)
+		if err != nil {
+			return err
+		}
+		in.URL = "github:" + owner + "/" + repo + "/" + u.New
+		m.Nix.Inputs[u.Name] = in
+	}
 	return m.Save(dir)
 }

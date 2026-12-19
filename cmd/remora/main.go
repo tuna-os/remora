@@ -466,6 +466,13 @@ func cmdUpgrade(dir string, noBuild bool) error {
 			return err
 		}
 	}
+	var inputUps []buildplan.NixInputUpdate
+	if m.Nix != nil {
+		inputUps, err = buildplan.ResolveNixInputs(m)
+		if err != nil {
+			return err
+		}
+	}
 	old, updated, err := buildplan.UpgradeBase(dir, m)
 	if err != nil {
 		return err
@@ -478,6 +485,20 @@ func cmdUpgrade(dir string, noBuild bool) error {
 				return err
 			}
 			fmt.Printf("nixpkgs updated: from %s to %s\n", nixOld, nixNew)
+		}
+		var moved []buildplan.NixInputUpdate
+		for _, u := range inputUps {
+			if u.Old == u.New {
+				fmt.Printf("nix input %s is up to date: %s\n", u.Name, u.New)
+			} else {
+				moved = append(moved, u)
+				fmt.Printf("nix input %s updated: from %s to %s\n", u.Name, u.Old, u.New)
+			}
+		}
+		if len(moved) > 0 {
+			if err := buildplan.SaveNixInputs(dir, m, moved); err != nil {
+				return err
+			}
 		}
 	}
 	if updated == old {

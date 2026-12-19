@@ -66,6 +66,35 @@ type Nix struct {
 	Branch string `yaml:"branch,omitempty"`
 	// Packages are attribute paths in Nixpkgs (ripgrep, python3Packages.requests).
 	Packages []string `yaml:"packages"`
+	// Inputs are extra pinned flakes, keyed by input name. A package refers to
+	// one as <input>#<attrpath>; a bare attribute path still means Nixpkgs.
+	Inputs map[string]NixInput `yaml:"inputs,omitempty"`
+}
+
+// NixInput is one extra flake input: a commit-pinned github: ref and the
+// branch `remora upgrade` follows. Without Branch the input is never re-pinned.
+type NixInput struct {
+	URL    string `yaml:"url"`
+	Branch string `yaml:"branch,omitempty"`
+}
+
+// nixInputName is a flake input name; "nixpkgs" is reserved.
+var nixInputName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+
+// validNixPackage checks a bare attribute path or <input>#<attrpath> against
+// the declared inputs.
+func (n *Nix) validNixPackage(p string) error {
+	attr := p
+	if in, a, ok := strings.Cut(p, "#"); ok {
+		if _, found := n.Inputs[in]; !found {
+			return fmt.Errorf("nix package %q refers to undeclared input %q", p, in)
+		}
+		attr = a
+	}
+	if !nixAttrPath.MatchString(attr) {
+		return fmt.Errorf("nix package %q is not a plain attribute path (letters, digits, _, -, and . only)", p)
+	}
+	return nil
 }
 
 // DefaultNixBranch is the nixpkgs branch used when nix.branch is unset.
@@ -211,8 +240,8 @@ func (m *Manifest) AddNixPackages(pkgs []string) ([]string, error) {
 		return nil, fmt.Errorf("no nix: section in the manifest — add one with a pinned nixpkgs (nix.nixpkgs: github:NixOS/nixpkgs/<40-hex rev>) first")
 	}
 	for _, p := range pkgs {
-		if !nixAttrPath.MatchString(p) {
-			return nil, fmt.Errorf("nix package %q is not a plain attribute path (letters, digits, _, -, and . only)", p)
+		if err := m.Nix.validNixPackage(p); err != nil {
+			return nil, err
 		}
 	}
 	var added []string
@@ -269,9 +298,20 @@ func (m *Manifest) Validate() error {
 		if len(m.Nix.Packages) == 0 {
 			return fmt.Errorf("nix.packages must list at least one attribute path")
 		}
+		for name, in := range m.Nix.Inputs {
+			if !nixInputName.MatchString(name) || name == "nixpkgs" {
+				return fmt.Errorf("nix.inputs name %q must match [A-Za-z_][A-Za-z0-9_-]* and not be nixpkgs", name)
+			}
+			if !nixpkgsPin.MatchString(in.URL) {
+				return fmt.Errorf("nix.inputs.%s.url must pin a commit, like github:owner/repo/<40-hex rev>, got %q", name, in.URL)
+			}
+			if in.Branch != "" && !nixBranch.MatchString(in.Branch) {
+				return fmt.Errorf("nix.inputs.%s.branch %q is not a plain branch name (letters, digits, ., _, /, - only; no leading -)", name, in.Branch)
+			}
+		}
 		for _, p := range m.Nix.Packages {
-			if !nixAttrPath.MatchString(p) {
-				return fmt.Errorf("nix package %q is not a plain attribute path (letters, digits, _, -, and . only)", p)
+			if err := m.Nix.validNixPackage(p); err != nil {
+				return err
 			}
 		}
 	}
