@@ -126,7 +126,8 @@ prepare_base_image() {
     local cf="$WORK_DIR/Containerfile.e2e-base"
     cat > "$cf" <<EOF
 FROM $BASE_IMAGE
-RUN systemctl enable sshd && \\
+COPY remora /usr/bin/remora
+RUN chmod 0755 /usr/bin/remora && systemctl enable sshd && \\
     mkdir -p /etc/ssh/sshd_config.d && \\
     printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/90-e2e.conf && \\
     systemctl mask bootc-fetch-apply-updates.timer
@@ -196,16 +197,6 @@ vm_ssh() {
         -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR \
         root@localhost "$@"
-}
-
-vm_scp() {
-    scp -i "$SSH_KEY" -P "$SSH_PORT" \
-        -o BatchMode=yes \
-        -o ConnectTimeout=3 \
-        -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
-        -o LogLevel=ERROR \
-        "$@"
 }
 
 start_vm() {
@@ -289,9 +280,8 @@ run_vm_tests() {
     wait_for_ssh "initial VM boot"
     boot_id_1=$(cat "$WORK_DIR/last_boot_id")
 
-    step "Installing remora binary into VM..."
-    vm_scp "$WORK_DIR/remora" root@localhost:/usr/local/bin/remora
-    vm_ssh "chmod 0755 /usr/local/bin/remora && remora --help >/dev/null"
+    step "Checking remora binary baked into the image..."
+    vm_ssh "remora --help >/dev/null"
 
     step "Pre-pulling base image inside VM (with retries)..."
     vm_ssh bash -s -- "$BASE_IMAGE" <<'EOF'
