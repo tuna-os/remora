@@ -80,10 +80,17 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      # goreleaser-action checks the signature on the GoReleaser checksums file
+      # only when cosign is on PATH. Without cosign it skips the check.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
-          version: "~> v2"
+          # One exact GoReleaser release, not a range. This job builds the
+          # binary that runs as root on the host, so a new GoReleaser must
+          # arrive in a reviewed change. Major 2 matches `version: 2` in
+          # .goreleaser.yml.
+          version: v2.20.3
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

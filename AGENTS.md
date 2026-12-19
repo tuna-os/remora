@@ -3,8 +3,9 @@
 `remora` layers packages onto a bootc host by building a local derived image
 and rebasing onto it. Go, single binary, runs as **root** on the user's host.
 
-The domain is documented unusually well in the code itself — start with the
-package comments in [`internal/generate`](internal/generate/containerfile.go)
+The domain is documented unusually well in the code itself — start with
+[`ARCHITECTURE.md`](ARCHITECTURE.md) for the high-level contributor map,
+the package comments in [`internal/generate`](internal/generate/containerfile.go)
 and [`internal/resolve`](internal/resolve/resolve.go), and
 [`README.md`](README.md) for the user-facing model. This file covers what
 those do *not* say: what CI actually enforces, and what breaks quietly.
@@ -58,9 +59,11 @@ just check      # gofmt -l must be empty, go vet ./..., go test ./... -count=1
 go build ./...
 ```
 
-`ci.yml` runs exactly that plus `golangci-lint` and the three smoke blocks,
-and gates on a `required-checks` job with `if: always()`, so a skipped or
-cancelled `test` job reports failure rather than an absent check.
+`ci.yml` runs those checks plus `golangci-lint` and the three smoke blocks in
+`test`, runs a real `podman build --timestamp 0` and no-op rebuild check against
+`quay.io/fedora/fedora-bootc:latest` in `build`, and gates on a
+`required-checks` job with `if: always()` (`needs: [test, build]`), so a
+skipped or cancelled job reports failure rather than an absent check.
 
 `golangci-lint` (configured by `.golangci.yml`, version pinned in `ci.yml`) is
 the one CI check `just check` does not cover — `just lint` is `go vet` alone.
