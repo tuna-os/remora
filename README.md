@@ -172,8 +172,15 @@ puts its `bin` on `PATH`.
 - The store is **read-only** at runtime. `nix profile install` on the running
   host cannot work; edit the manifest and rebuild instead.
 - There is no runtime GC. Paths leave the image when a rebuild drops them.
-- `nixpkgs` must name a commit, not a branch. Re-pinning it is a manual edit
-  for now.
+- `nixpkgs` must name a commit, not a branch. `remora upgrade` re-pins it:
+  it resolves the head of `nix.branch` (default `nixos-unstable`) with
+  `git ls-remote` and rewrites `nix.nixpkgs` in `remora.yaml`. Rewriting the
+  manifest does not preserve comments.
+- `remora install --nix ripgrep helix` and `remora remove --nix ripgrep` edit
+  `nix.packages` (attribute paths, validated) and rebuild, honouring
+  `--no-build`. `install --nix` needs an existing `nix:` section with a pinned
+  `nixpkgs`; it never creates one. Removing the last package drops the whole
+  `nix:` section, and with it the Nix layer.
 - Editing `packages:` does not rebuild the Nix closure, and editing `nix:`
   does not rebuild the package layer.
 - The Containerfile gains one more `<<'REMORA_EOF'` heredoc (in the Nix

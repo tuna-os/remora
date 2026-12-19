@@ -411,3 +411,63 @@ func TestCmdShimsErrorEmitsSlogCategory(t *testing.T) {
 		}
 	})
 }
+
+func TestRunNixFlagOnlyWithInstallRemove(t *testing.T) {
+	err := run([]string{"--dir", t.TempDir(), "--nix", "list"})
+	if err == nil || !strings.Contains(err.Error(), "--nix") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRunNixFlagRejectedForOtherCommands(t *testing.T) {
+	err := run([]string{"--dir", t.TempDir(), "list", "--nix"})
+	if err == nil || !strings.Contains(err.Error(), "--nix only applies to install and remove") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func writeNixTestManifest(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(manifest.Path(dir), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+const nixTestHead = "base: quay.io/fedora/fedora-bootc:42\npackage_manager: dnf\npackages: [htop]\n"
+const nixTestSection = "nix:\n  nixpkgs: github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567\n  packages: [ripgrep]\n"
+
+func TestRunInstallRemoveNixNoBuild(t *testing.T) {
+	dir := writeNixTestManifest(t, nixTestHead+nixTestSection)
+	if err := run([]string{"--dir", dir, "--no-build", "install", "--nix", "helix"}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Nix == nil || strings.Join(m.Nix.Packages, " ") != "ripgrep helix" || strings.Join(m.Packages, " ") != "htop" {
+		t.Fatalf("after install: %+v", m)
+	}
+	if err := run([]string{"--dir", dir, "--no-build", "remove", "--nix", "ripgrep", "helix"}); err != nil {
+		t.Fatal(err)
+	}
+	if m, err = manifest.Load(dir); err != nil {
+		t.Fatal(err)
+	}
+	if m.Nix != nil {
+		t.Fatalf("nix section should be gone: %+v", m.Nix)
+	}
+}
+
+func TestRunNixWithoutSection(t *testing.T) {
+	dir := writeNixTestManifest(t, nixTestHead)
+	err := run([]string{"--dir", dir, "--no-build", "install", "--nix", "helix"})
+	if err == nil || !strings.Contains(err.Error(), "no nix: section") {
+		t.Fatalf("install err = %v", err)
+	}
+	if err := run([]string{"--dir", dir, "--no-build", "remove", "--nix", "helix"}); err != nil {
+		t.Fatalf("remove --nix without a section should be a no-op, got %v", err)
+	}
+}
