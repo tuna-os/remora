@@ -97,6 +97,85 @@ jobs:
           ! grep -q 'remora.lock.yaml' "$D/Containerfile"
           grep -q 'apt-get install -y' "$D/Containerfile"
 
+      - name: Smoke the Nix layer without a container runtime
+        run: |
+          D=$(mktemp -d)
+          printf 'base: quay.io/fedora/fedora-bootc\npackage_manager: dnf\npackages: [htop]\nnix:\n  nixpkgs: github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567\n  packages: [hello]\n' > "$D/remora.yaml"
+          printf 'quay.io/fedora/fedora-bootc@sha256:%064d\n' 0 > "$D/base"
+          ./remora generate --dir "$D"
+          grep -q ' AS nix-build' "$D/Containerfile"
+          grep -q 'COPY --from=nix-build' "$D/Containerfile"
+          grep -q '/nix/var/nix/profiles/remora' "$D/Containerfile"
+          # The three distro heredocs plus the Nix build script.
+          test "$(grep -c "<<'REMORA_EOF'" "$D/Containerfile")" = 4
+
+  build:
+    # No job-level `if:` on this job; see the comment on `test`.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Ensure podman and skopeo are installed
+        run: |
+          set -euo pipefail
+          # Free unused runner toolchains so container storage has headroom.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          # Do not apt-install podman when the runner already ships one,
+          # avoiding crun/podman version skew; clear any stale lock files.
+          pkgs=()
+          if ! command -v podman >/dev/null 2>&1; then
+            pkgs+=(podman)
+          fi
+          if ! command -v skopeo >/dev/null 2>&1; then
+            pkgs+=(skopeo)
+          fi
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+          sudo rm -f /dev/shm/libpod_lock /dev/shm/libpod_rootless_lock_* || true
+          podman --version
+          skopeo --version
+      - name: Build and verify no-op rebuild digest stability
+        run: |
+          set -euo pipefail
+          go build -o remora ./cmd/remora
+          D=$(mktemp -d)
+          trap 'sudo rm -rf "$D"' EXIT
+          printf 'base: quay.io/fedora/fedora-bootc:latest\npackages: [htop]\n' > "$D/remora.yaml"
+
+          # Pre-pull with retries: registry CDNs occasionally drop blobs mid-transfer.
+          for i in 1 2 3; do
+            sudo podman pull quay.io/fedora/fedora-bootc:latest && break
+            [ "$i" -lt 3 ] || exit 1
+            sleep $((i * 10))
+          done
+
+          sudo ./remora generate --dir "$D"
+          test -s "$D/base"
+          grep -q '^FROM quay\.io/fedora/fedora-bootc:latest@sha256:' "$D/Containerfile"
+
+          # First build: exercises rpmdb copy-up (#44/#98), package install,
+          # state scrubbing, and `bootc container lint`.
+          sudo podman build --timestamp 0 -t localhost/remora-ci:latest "$D"
+          digest1=$(sudo podman inspect --format '{{.Digest}}' localhost/remora-ci:latest)
+          test -n "$digest1"
+          sudo podman run --rm --entrypoint "" localhost/remora-ci:latest rpm -q htop
+
+          # Rebuild with unchanged inputs: digest must stay identical so
+          # `remora apply` treats it as a no-op.
+          sudo ./remora generate --dir "$D"
+          sudo podman build --timestamp 0 -t localhost/remora-ci:latest "$D"
+          digest2=$(sudo podman inspect --format '{{.Digest}}' localhost/remora-ci:latest)
+          echo "build 1 digest: $digest1"
+          echo "build 2 digest: $digest2"
+          test "$digest1" = "$digest2"
+
   build-apt:
     # No job-level `if:` on this job; see the comment on `test`.
     runs-on: ubuntu-26.04
@@ -177,8 +256,8 @@ jobs:
 
   required-checks:
     if: always()
-    needs: [test, build-apt]
+    needs: [test, build, build-apt]
     runs-on: ubuntu-26.04
     steps:
       - name: Verify required validation passed
-        run: test "${{ needs.test.result }}" = success && test "${{ needs.build-apt.result }}" = success
+        run: test "${{ needs.test.result }}" = success && test "${{ needs.build.result }}" = success && test "${{ needs.build-apt.result }}" = success

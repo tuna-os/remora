@@ -1,7 +1,9 @@
 package factory
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -331,10 +333,89 @@ func TestDisableTriggersTimerFailureKeepsHook(t *testing.T) {
 func TestArmUupdHookReloadErrorPropagates(t *testing.T) {
 	root := t.TempDir()
 	var calls []string
-	if err := ArmUupdHook(root, recordSystemctl(&calls, "daemon-reload")); err == nil {
-		t.Fatal("ArmUupdHook = nil, want the reload error")
+	err := ArmUupdHook(root, recordSystemctl(&calls, "daemon-reload"))
+	if err == nil || !strings.Contains(err.Error(), "reloading systemd") {
+		t.Fatalf("ArmUupdHook = %v, want reloading systemd error", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, UupdDropinPath)); err != nil {
 		t.Errorf("hook not written before reload: %v", err)
 	}
+}
+
+func TestTriggerErrorsNamePhase(t *testing.T) {
+	root := t.TempDir()
+	var calls []string
+	if err := EnableTriggers(root, false, recordSystemctl(&calls, "enable")); err == nil || !strings.Contains(err.Error(), "enabling timer") {
+		t.Fatalf("EnableTriggers err = %v, want enabling timer phase", err)
+	}
+	if err := DisableTriggers(root, recordSystemctl(&calls, "disable")); err == nil || !strings.Contains(err.Error(), "disabling timer") {
+		t.Fatalf("DisableTriggers err = %v, want disabling timer phase", err)
+	}
+}
+
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	return &buf
+}
+
+func TestFactoryFailuresEmitSlogErrorCategories(t *testing.T) {
+	t.Run("WriteContext failure", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "build_files"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		if err := WriteContext(dir, &manifest.Manifest{}, "base:latest", "dnf", ""); err == nil {
+			t.Fatal("WriteContext = nil, want error")
+		}
+		if !strings.Contains(buf.String(), "phase=context.generate") || !strings.Contains(buf.String(), "error_category=context_generate_error") {
+			t.Errorf("slog output = %q", buf.String())
+		}
+	})
+
+	t.Run("ArmUupdHook failure", func(t *testing.T) {
+		buf := captureSlog(t)
+		var calls []string
+		if err := ArmUupdHook(t.TempDir(), recordSystemctl(&calls, "daemon-reload")); err == nil {
+			t.Fatal("ArmUupdHook = nil, want error")
+		}
+		if !strings.Contains(buf.String(), "phase=uupd.arm") || !strings.Contains(buf.String(), "error_category=systemd_error") {
+			t.Errorf("slog output = %q", buf.String())
+		}
+	})
+
+	t.Run("EnableTriggers and DisableTriggers failure", func(t *testing.T) {
+		buf := captureSlog(t)
+		var calls []string
+		_ = EnableTriggers(t.TempDir(), false, recordSystemctl(&calls, "enable"))
+		if !strings.Contains(buf.String(), "phase=triggers.enable") || !strings.Contains(buf.String(), "error_category=systemd_error") {
+			t.Errorf("EnableTriggers slog output = %q", buf.String())
+		}
+		buf.Reset()
+		_ = DisableTriggers(t.TempDir(), recordSystemctl(&calls, "disable"))
+		if !strings.Contains(buf.String(), "phase=triggers.disable") || !strings.Contains(buf.String(), "error_category=systemd_error") {
+			t.Errorf("DisableTriggers slog output = %q", buf.String())
+		}
+	})
+
+	t.Run("InstallUnits and UpdateUnits failure", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "etc"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buf := captureSlog(t)
+		_ = InstallUnits(&manifest.Manifest{}, "/srv/remora", root, "/usr/bin/remora", func() error { return nil })
+		if !strings.Contains(buf.String(), "phase=units.reconcile") || !strings.Contains(buf.String(), "error_category=systemd_error") {
+			t.Errorf("InstallUnits slog output = %q", buf.String())
+		}
+		buf.Reset()
+		_ = UpdateUnits(&manifest.Manifest{}, "/srv/remora", root, "/usr/bin/remora", func() error { return nil })
+		if !strings.Contains(buf.String(), "phase=units.reconcile") || !strings.Contains(buf.String(), "error_category=systemd_error") {
+			t.Errorf("UpdateUnits slog output = %q", buf.String())
+		}
+	})
 }

@@ -15,6 +15,7 @@ package generate
 import (
 	"fmt"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -164,10 +165,31 @@ func writeNixStage(b *strings.Builder, n *manifest.Nix) {
 	}
 	fmt.Fprintf(b, "profile=\"$(nix \"${nix_flags[@]}\" build --no-link --print-out-paths --impure --expr '\n")
 	fmt.Fprintf(b, "  let\n")
-	fmt.Fprintf(b, "    pkgs = (builtins.getFlake %q).legacyPackages.${builtins.currentSystem};\n", n.Nixpkgs)
-	fmt.Fprintf(b, "  in pkgs.buildEnv {\n")
-	fmt.Fprintf(b, "    name = \"remora-system\";\n")
-	fmt.Fprintf(b, "    paths = map (a: pkgs.lib.attrByPath (pkgs.lib.splitString \".\" a) (throw \"nix: no attribute ${a}\") pkgs)\n")
+	if len(n.Inputs) == 0 {
+		fmt.Fprintf(b, "    pkgs = (builtins.getFlake %q).legacyPackages.${builtins.currentSystem};\n", n.Nixpkgs)
+		fmt.Fprintf(b, "  in pkgs.buildEnv {\n")
+		fmt.Fprintf(b, "    name = \"remora-system\";\n")
+		fmt.Fprintf(b, "    paths = map (a: pkgs.lib.attrByPath (pkgs.lib.splitString \".\" a) (throw \"nix: no attribute ${a}\") pkgs)\n")
+	} else {
+		// Extra inputs: packages are "<input>#<attr>" or a bare nixpkgs attr.
+		names := make([]string, 0, len(n.Inputs))
+		for name := range n.Inputs {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		fmt.Fprintf(b, "    sys = builtins.currentSystem;\n")
+		fmt.Fprintf(b, "    pkgs = (builtins.getFlake %q).legacyPackages.${sys};\n", n.Nixpkgs)
+		fmt.Fprintf(b, "    sets = { nixpkgs = pkgs;")
+		for _, name := range names {
+			fmt.Fprintf(b, " %s = let f = builtins.getFlake %q; in f.legacyPackages.${sys} or f.packages.${sys};", name, n.Inputs[name].URL)
+		}
+		fmt.Fprintf(b, " };\n")
+		fmt.Fprintf(b, "  in pkgs.buildEnv {\n")
+		fmt.Fprintf(b, "    name = \"remora-system\";\n")
+		fmt.Fprintf(b, "    paths = map (s: let p = pkgs.lib.splitString \"#\" s; in\n")
+		fmt.Fprintf(b, "      pkgs.lib.attrByPath (pkgs.lib.splitString \".\" (pkgs.lib.last p)) (throw \"nix: no attribute ${s}\")\n")
+		fmt.Fprintf(b, "        sets.${if builtins.length p == 2 then builtins.head p else \"nixpkgs\"})\n")
+	}
 	fmt.Fprintf(b, "      [ %s ];\n", strings.Join(attrs, " "))
 	fmt.Fprintf(b, "  }')\"\n\n")
 	b.WriteString("mkdir -p /out/etc/profile.d\n")
