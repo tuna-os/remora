@@ -393,6 +393,19 @@ func TestCheckExecutableWith(t *testing.T) {
 			},
 		},
 		{
+			name: "group-writable 0775 executable refused",
+			exe:  "/usr/local/bin/remora",
+			entries: map[string]fakeMeta{
+				"/":                     {0, os.ModeDir | 0o755},
+				"/usr":                  {0, os.ModeDir | 0o755},
+				"/usr/local":            {0, os.ModeDir | 0o755},
+				"/usr/local/bin":        {0, os.ModeDir | 0o755},
+				"/usr/local/bin/remora": {0, 0o775},
+			},
+			wantErr:   true,
+			wantParts: []string{"/usr/local/bin/remora", "group", supportedInstallCmd},
+		},
+		{
 			name:      "empty path refused",
 			exe:       "",
 			wantErr:   true,

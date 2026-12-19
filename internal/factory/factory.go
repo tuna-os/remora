@@ -277,6 +277,12 @@ func checkComponent(exe, path string, isExe bool, lstat, stat PathStat) error {
 		if mode&0o002 != 0 {
 			return untrustedExeError(exe, path, fmt.Sprintf("writable by others (mode %04o)", mode.Perm()))
 		}
+		// The binary itself must never be group-writable. Directories may be:
+		// Debian creates /usr/local/bin as root:staff 2775, and the documented
+		// install target must stay accepted (hive decision on issue #185).
+		if isExe && mode&0o020 != 0 {
+			return untrustedExeError(exe, path, fmt.Sprintf("writable by its group (mode %04o)", mode.Perm()))
+		}
 	}
 	return nil
 }
