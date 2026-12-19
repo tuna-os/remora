@@ -217,12 +217,14 @@ func cmdModify(dir string, add, remove []string, noBuild, nix bool) error {
 		return fmt.Errorf("no packages given")
 	}
 	if nix {
-		added, err := m.AddNixPackages(add)
-		if err != nil {
-			return err
-		}
-		if len(added) > 0 {
-			fmt.Println("added (nix):", strings.Join(added, " "))
+		if len(add) > 0 {
+			added, err := m.AddNixPackages(add)
+			if err != nil {
+				return err
+			}
+			if len(added) > 0 {
+				fmt.Println("added (nix):", strings.Join(added, " "))
+			}
 		}
 		hadNix := m.Nix != nil
 		if removed := m.RemoveNixPackages(remove); len(removed) > 0 {
