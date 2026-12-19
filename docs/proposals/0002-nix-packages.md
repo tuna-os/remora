@@ -1,7 +1,7 @@
 # Proposal 0002 — Nix packages
 
-**Status**: accepted (phase 1 and phase 2 verbs shipped; flake inputs specified
-here, implementation next)
+**Status**: accepted (phase 1, the phase 2 re-pin, `--nix` verbs and flake inputs
+shipped; Icefish decided as out of scope)
 **Touches**: `internal/manifest` (the `nix:` section), `internal/resolve`
 (`nix.go`), `internal/generate` (`containerfile.go`), `cmd/remora`
 (`install`/`remove`/`upgrade`), README. Tracking issue: #222
@@ -59,7 +59,7 @@ Remora's Nix support targets the bootc variants. On Icefish (TunaOS on NixOS),
 use the NixOS module system or a user profile. Remora does not detect Icefish
 or special-case it. A future change to that is a new proposal.
 
-## Decision: flake inputs (spec for the next PR)
+## Decision: flake inputs (shipped in #258)
 
 Schema:
 
