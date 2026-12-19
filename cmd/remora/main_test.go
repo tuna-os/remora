@@ -195,6 +195,61 @@ func TestCmdRebasePreviousWithoutHistory(t *testing.T) {
 	}
 }
 
+// An option handed to `remora install` (the shims forward whatever followed
+// `dnf install`) must not be recorded: the package list is written onto the
+// package manager's command line in every later build. The whole argument
+// list is refused, so the manifest is left exactly as it was.
+func TestInstallRejectsOptionsAndLeavesManifestUnchanged(t *testing.T) {
+	for _, opt := range []string{"-y", "--nogpgcheck", "--repofrompath=x,https://example.invalid/repo", "--"} {
+		for _, pkgArgs := range [][]string{{"vim", opt}, {opt, "vim"}} {
+			dir := t.TempDir()
+			const before = "package_manager: dnf\npackages: [htop]\n"
+			if err := os.WriteFile(manifest.Path(dir), []byte(before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := append([]string{"--dir", dir, "--no-build", "install"}, pkgArgs...)
+			err := run(args)
+			if err == nil {
+				t.Fatalf("install %v = nil, want error", pkgArgs)
+			}
+			if !strings.Contains(err.Error(), opt) {
+				t.Errorf("install %v: error %q does not name the option", pkgArgs, err)
+			}
+			after, err := os.ReadFile(manifest.Path(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != before {
+				t.Errorf("install %v rewrote the manifest:\n%s", pkgArgs, after)
+			}
+		}
+	}
+}
+
+// `remora remove` must still accept arguments starting with `-` so an operator
+// can remove a flag that was already recorded in remora.yaml.
+func TestRemoveAllowsExistingOptionEntries(t *testing.T) {
+	dir := t.TempDir()
+	const before = "package_manager: dnf\npackages: [--nogpgcheck, htop]\n"
+	if err := os.WriteFile(manifest.Path(dir), []byte(before), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const pinnedBase = "quay.io/fedora/fedora-bootc@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	if err := manifest.SaveBase(dir, pinnedBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"--dir", dir, "--no-build", "remove", "--nogpgcheck"}); err != nil {
+		t.Fatalf("remove --nogpgcheck = %v, want nil", err)
+	}
+	m, err := manifest.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Packages) != 1 || m.Packages[0] != "htop" {
+		t.Fatalf("manifest packages after remove = %v, want [htop]", m.Packages)
+	}
+}
+
 func captureStderr(t *testing.T, fn func()) string {
 	t.Helper()
 	origStderr := os.Stderr

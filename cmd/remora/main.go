@@ -241,6 +241,15 @@ func cmdModify(dir string, add, remove []string, noBuild, nix bool) error {
 	if len(add) == 0 && len(remove) == 0 {
 		return fmt.Errorf("no packages given")
 	}
+	// The package list is written onto the package manager's command line in
+	// every later build, so an option recorded here would silently apply to
+	// all of them. remove is not checked: it is how an entry that is already
+	// in the manifest gets deleted.
+	for _, p := range add {
+		if strings.HasPrefix(p, "-") {
+			return fmt.Errorf("%q is an option, not a package: remora install takes package names only and passes no options to the package manager", p)
+		}
+	}
 	if nix {
 		if len(add) > 0 {
 			added, err := m.AddNixPackages(add)
