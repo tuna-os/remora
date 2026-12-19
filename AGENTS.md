@@ -3,8 +3,9 @@
 `remora` layers packages onto a bootc host by building a local derived image
 and rebasing onto it. Go, single binary, runs as **root** on the user's host.
 
-The domain is documented unusually well in the code itself — start with the
-package comments in [`internal/generate`](internal/generate/containerfile.go)
+The domain is documented unusually well in the code itself — start with
+[`ARCHITECTURE.md`](ARCHITECTURE.md) for the high-level contributor map,
+the package comments in [`internal/generate`](internal/generate/containerfile.go)
 and [`internal/resolve`](internal/resolve/resolve.go), and
 [`README.md`](README.md) for the user-facing model. This file covers what
 those do *not* say: what CI actually enforces, and what breaks quietly.
