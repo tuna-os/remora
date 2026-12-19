@@ -4,7 +4,7 @@
 (`package_manager: none`) then phase 2 (sysext backend, experimental, explicit
 `backend: image | sysext`). Remaining phases are draft.
 **Targets**: [projectbluefin/dakota](https://github.com/projectbluefin/dakota),
-[tuna-os/tromso](https://github.com/hanthor/tromso)
+[tuna-os/tromso](https://github.com/tuna-os/tromso)
 **Touches**: `internal/host` (detection), `internal/generate` (Containerfile),
 `internal/resolve` (lockfile), `internal/shim`, a new artifact backend,
 `ROADMAP.md` (#56, #55)

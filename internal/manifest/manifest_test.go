@@ -3,6 +3,7 @@ package manifest
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -142,4 +143,57 @@ func TestValidateNix(t *testing.T) {
 			t.Errorf("%s: err=%v, want ok=%v", c.name, err, c.ok)
 		}
 	}
+}
+
+func TestNixBranchValidation(t *testing.T) {
+	base := func(b string) *Manifest {
+		return &Manifest{Nix: &Nix{Nixpkgs: "github:NixOS/nixpkgs/" + strings.Repeat("a", 40), Branch: b, Packages: []string{"ripgrep"}}}
+	}
+	for _, ok := range []string{"", "nixos-unstable", "release-25.05", "feat/x"} {
+		if err := base(ok).Validate(); err != nil {
+			t.Errorf("%q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"-x", "a b", "a;b", "$x"} {
+		if err := base(bad).Validate(); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func FuzzManifestLoad(f *testing.F) {
+	for _, s := range []string{
+		"",
+		"packages: [vim, git]\n",
+		"package_manager: bogus\n",
+		"packages: ['a b']\n",
+		"nix:\n  nixpkgs: github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567\n  packages: [ripgrep]\n",
+		"nix:\n  nixpkgs: master\n",
+		"image: \"a b\"\n",
+		"{{{",
+	} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		dir := t.TempDir()
+		if err := os.WriteFile(Path(dir), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m, err := Load(dir)
+		if err != nil {
+			return
+		}
+		if m == nil {
+			t.Fatal("nil manifest with nil error")
+		}
+		if err := m.Validate(); err != nil {
+			t.Fatalf("loaded manifest fails Validate: %v", err)
+		}
+		if m.ImageTag() == "" || m.OnCalendar() == "" {
+			t.Fatal("empty defaults")
+		}
+		if m.Nix != nil && m.Nix.BranchOrDefault() == "" {
+			t.Fatal("empty nix branch")
+		}
+	})
 }
