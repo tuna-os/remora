@@ -36,7 +36,7 @@ jobs:
           # binary that runs as root on the host, so a new GoReleaser must
           # arrive in a reviewed change. Major 2 matches `version: 2` in
           # .goreleaser.yml.
-          version: v2.20.3
+          version: v2.20.6
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
