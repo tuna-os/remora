@@ -125,9 +125,8 @@ something CI will catch.
 - **Don't lower the install bar in the README.** The documented install
   verifies `checksums.txt` *before* `sudo install`, deliberately: this binary
   runs as root, puts shims in `/usr/local/bin` ahead of `/usr/bin`, and owns a
-  timer that rebases the host image. (That file proves transit integrity only,
-  not provenance — signing is tracked in
-  [#19](https://github.com/tuna-os/remora/issues/19).)
+  timer that rebases the host image. (Provenance is verified with keyless
+  GitHub artifact attestations via `gh attestation verify`.)
 
 ## Releases
 
