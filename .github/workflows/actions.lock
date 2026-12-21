@@ -17,6 +17,9 @@ workflows:
     '.github/workflows/e2e.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.1.0'
+    '.github/workflows/govulncheck.yml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
     '.github/workflows/nix-build.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.1.0'
