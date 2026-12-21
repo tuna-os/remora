@@ -24,6 +24,30 @@ func TestParseBootedImageEmpty(t *testing.T) {
 	}
 }
 
+func FuzzParseBootedImage(f *testing.F) {
+	for _, status := range [][]byte{
+		[]byte(`{"status":{"booted":{"image":{"image":{"image":"ghcr.io/tuna-os/yellowfin:gnome"}}}}}`),
+		[]byte(`{"status":{}}`),
+		[]byte(`{"status":{"booted":null}}`),
+		[]byte(`{`),
+		nil,
+	} {
+		f.Add(status)
+	}
+	f.Fuzz(func(t *testing.T, statusJSON []byte) {
+		image, err := parseBootedImage(statusJSON)
+		if err != nil {
+			if image != "" {
+				t.Fatalf("image = %q with error %v", image, err)
+			}
+			return
+		}
+		if image == "" {
+			t.Fatal("empty image without error")
+		}
+	})
+}
+
 func TestBootedImage(t *testing.T) {
 	putOnPath(t, "bootc", `#!/bin/sh
 cat <<'EOF'
@@ -72,6 +96,30 @@ func TestParseBootedImageDigestNoImage(t *testing.T) {
 	}
 }
 
+func FuzzParseBootedImageDigest(f *testing.F) {
+	for _, status := range [][]byte{
+		[]byte(`{"status":{"booted":{"image":{"image":{"image":"quay.io/fedora/fedora-bootc:42"},"imageDigest":"sha256:abc"}}}}`),
+		[]byte(`{"status":{}}`),
+		[]byte(`{"status":{"booted":null}}`),
+		[]byte(`{`),
+		nil,
+	} {
+		f.Add(status)
+	}
+	f.Fuzz(func(t *testing.T, statusJSON []byte) {
+		image, digest, err := parseBootedImageDigest(statusJSON)
+		if err != nil {
+			if image != "" || digest != "" {
+				t.Fatalf("image,digest = %q,%q with error %v", image, digest, err)
+			}
+			return
+		}
+		if image == "" {
+			t.Fatal("empty image without error")
+		}
+	})
+}
+
 // A staged deployment is what the system will boot next, so it wins over
 // the booted one when deciding whether a switch would change anything.
 func TestParseStagedOrBootedDigest(t *testing.T) {
@@ -107,6 +155,25 @@ func TestParseStagedOrBootedDigestBadJSON(t *testing.T) {
 	if _, err := parseStagedOrBootedDigest([]byte("not json")); err == nil {
 		t.Fatal("expected a parse error")
 	}
+}
+
+func FuzzParseStagedOrBootedDigest(f *testing.F) {
+	for _, status := range [][]byte{
+		[]byte(`{"status":{"staged":{"image":{"imageDigest":"sha256:staged"}},"booted":{"image":{"imageDigest":"sha256:booted"}}}}`),
+		[]byte(`{"status":{"booted":{"image":{"imageDigest":"sha256:booted"}}}}`),
+		[]byte(`{"status":{}}`),
+		[]byte(`{"status":{"staged":null,"booted":null}}`),
+		[]byte(`{`),
+		nil,
+	} {
+		f.Add(status)
+	}
+	f.Fuzz(func(t *testing.T, statusJSON []byte) {
+		digest, err := parseStagedOrBootedDigest(statusJSON)
+		if err != nil && digest != "" {
+			t.Fatalf("digest = %q with error %v", digest, err)
+		}
+	})
 }
 
 func TestBuildBootcSwitchArgs(t *testing.T) {

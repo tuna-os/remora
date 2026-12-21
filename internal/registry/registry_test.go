@@ -13,6 +13,8 @@ func TestSplitDigest(t *testing.T) {
 		// A registry port contains a colon but never an @, so the last @
 		// is unambiguous.
 		{"registry:5000/img@sha256:def", "registry:5000/img", "sha256:def", true},
+		{"@sha256:abc", "@sha256:abc", "", false},
+		{"image@", "image@", "", false},
 	}
 	for _, c := range cases {
 		name, digest, ok := SplitDigest(c.ref)
@@ -21,6 +23,29 @@ func TestSplitDigest(t *testing.T) {
 				c.ref, name, digest, ok, c.name, c.digest, c.ok)
 		}
 	}
+}
+
+func FuzzSplitDigest(f *testing.F) {
+	for _, ref := range []string{
+		"quay.io/fedora/fedora-bootc@sha256:abc",
+		"registry:5000/img@sha256:def",
+		"localhost/remora:latest",
+		"",
+		"@sha256:abc",
+		"image@",
+		"@",
+	} {
+		f.Add(ref)
+	}
+	f.Fuzz(func(t *testing.T, ref string) {
+		name, digest, ok := SplitDigest(ref)
+		if ok && (name == "" || digest == "") {
+			t.Fatalf("SplitDigest(%q) = %q,%q,true", ref, name, digest)
+		}
+		if !ok && digest != "" {
+			t.Fatalf("SplitDigest(%q) returned digest %q with ok=false", ref, digest)
+		}
+	})
 }
 
 // A ref that already carries a digest must be returned untouched — PinBase
