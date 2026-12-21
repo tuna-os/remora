@@ -244,7 +244,11 @@ Next steps:
 }
 
 func cmdModify(dir string, add, remove []string, noBuild, nix bool) error {
-	m, err := manifest.Load(dir)
+	load := manifest.Load
+	if len(remove) > 0 {
+		load = manifest.LoadForRemoval
+	}
+	m, err := load(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("no manifest at %s — run `remora init` first", manifest.Path(dir))

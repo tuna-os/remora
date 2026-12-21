@@ -123,6 +123,16 @@ func Path(dir string) string { return filepath.Join(dir, "remora.yaml") }
 
 // Load reads and validates the manifest in dir.
 func Load(dir string) (*Manifest, error) {
+	return load(dir, false)
+}
+
+// LoadForRemoval reads a manifest while allowing legacy package entries that
+// look like package-manager options, so callers can remove those entries.
+func LoadForRemoval(dir string) (*Manifest, error) {
+	return load(dir, true)
+}
+
+func load(dir string, allowOptionPackages bool) (*Manifest, error) {
 	start := time.Now()
 	path := Path(dir)
 	data, err := os.ReadFile(path)
@@ -135,7 +145,7 @@ func Load(dir string) (*Manifest, error) {
 		logFailure("manifest.load", dir, "manifest_parse_error", start, err)
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
-	if err := m.Validate(); err != nil {
+	if err := m.validate(allowOptionPackages); err != nil {
 		logFailure("manifest.load", dir, "manifest_validation_error", start, err)
 		return nil, fmt.Errorf("validating manifest %s: %w", path, err)
 	}
@@ -276,14 +286,21 @@ func (m *Manifest) RemoveNixPackages(pkgs []string) []string {
 }
 
 // Validate rejects manifests the generator can't act on. Package names are
-// checked against shell metacharacters because they are interpolated into
-// the generated Containerfile RUN line.
+// checked because they are interpolated into the generated Containerfile RUN
+// line and passed as package-manager arguments.
 func (m *Manifest) Validate() error {
+	return m.validate(false)
+}
+
+func (m *Manifest) validate(allowOptionPackages bool) error {
 	if m.PackageManager != "" && !slices.Contains(pkgmgr.Families(), m.PackageManager) {
 		return fmt.Errorf("package_manager must be one of %s (or empty for auto), got %q",
 			strings.Join(pkgmgr.Families(), ", "), m.PackageManager)
 	}
 	for _, p := range m.Packages {
+		if !allowOptionPackages && strings.HasPrefix(p, "-") {
+			return fmt.Errorf("package name %q looks like a package-manager option", p)
+		}
 		if strings.ContainsAny(p, " \t\n'\"`$&|;<>(){}\\") {
 			return fmt.Errorf("package name %q contains shell metacharacters", p)
 		}

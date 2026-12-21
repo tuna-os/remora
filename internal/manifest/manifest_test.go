@@ -47,6 +47,42 @@ func TestValidateRejectsShellMetachars(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsOptionPackage(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(Path(dir), []byte("packages: [--nogpgcheck, htop]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(dir); err == nil {
+		t.Fatal("expected rejection of option-looking package")
+	}
+}
+
+func TestLoadForRemovalAllowsRemovingOptionPackage(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(Path(dir), []byte("packages: [--nogpgcheck, htop]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := LoadForRemoval(dir)
+	if err != nil {
+		t.Fatalf("LoadForRemoval: %v", err)
+	}
+	if removed := m.RemovePackages([]string{"--nogpgcheck"}); len(removed) != 1 || removed[0] != "--nogpgcheck" {
+		t.Fatalf("RemovePackages = %v, want [--nogpgcheck]", removed)
+	}
+	if err := m.Save(dir); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load after removal: %v", err)
+	}
+	if len(got.Packages) != 1 || got.Packages[0] != "htop" {
+		t.Fatalf("packages after removal = %v, want [htop]", got.Packages)
+	}
+}
+
 func TestValidateRejectsUnknownPM(t *testing.T) {
 	m := &Manifest{PackageManager: "nix"}
 	if err := m.Validate(); err == nil {
