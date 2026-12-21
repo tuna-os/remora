@@ -47,6 +47,16 @@ func TestValidateRejectsShellMetachars(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsOptionPackage(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(Path(dir), []byte("packages: [--nogpgcheck, htop]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(dir); err == nil {
+		t.Fatal("expected rejection of option-looking package")
+	}
+}
+
 func TestValidateRejectsUnknownPM(t *testing.T) {
 	m := &Manifest{PackageManager: "nix"}
 	if err := m.Validate(); err == nil {
