@@ -72,6 +72,25 @@ func TestParseOSReleaseID(t *testing.T) {
 	}
 }
 
+func FuzzParseOSReleaseID(f *testing.F) {
+	for _, content := range [][]byte{
+		[]byte("NAME=Fedora\nID=fedora\nVERSION=42\n"),
+		[]byte("NAME=\"Ubuntu\"\nID=\"ubuntu\"\n"),
+		[]byte("NAME=Unknown\n"),
+		[]byte("ID=\nID=alpine\n"),
+		[]byte("ID=\"unterminated\n"),
+		nil,
+	} {
+		f.Add(content)
+	}
+	f.Fuzz(func(t *testing.T, content []byte) {
+		id := parseOSReleaseID(content)
+		if id != "" && !strings.Contains(string(content), id) {
+			t.Fatalf("ID %q is not present in the os-release input", id)
+		}
+	})
+}
+
 // The whole point of probing the image is that the base need not match the
 // host: a dnf host layering onto an apt base must render apt-get, not dnf.
 // These cases are the cross-family combinations issue #18 calls out.
@@ -118,6 +137,34 @@ func TestParseImageProbeUnknown(t *testing.T) {
 	if !strings.Contains(err.Error(), "package_manager") {
 		t.Errorf("error should point at the manifest override, got: %v", err)
 	}
+}
+
+func FuzzParseImageProbe(f *testing.F) {
+	for _, probe := range [][]byte{
+		[]byte("bin=apt-get\nid=debian\n"),
+		[]byte("bin=dnf5\nid=fedora\n"),
+		[]byte("id=ubuntu\n"),
+		[]byte(""),
+		[]byte("bin=unknown\nid=unknown\n"),
+		[]byte("bin=apt-get\r\nid=debian\r\n"),
+		nil,
+	} {
+		f.Add(probe)
+	}
+	f.Fuzz(func(t *testing.T, probe []byte) {
+		pm, err := parseImageProbe(probe)
+		if err != nil {
+			if pm != "" {
+				t.Fatalf("package manager = %q with error %v", pm, err)
+			}
+			return
+		}
+		switch pm {
+		case "dnf", "zypper", "pacman", "apt", "portage", "apk":
+		default:
+			t.Fatalf("unexpected package manager %q", pm)
+		}
+	})
 }
 
 func TestOSReleaseIDFromPath(t *testing.T) {

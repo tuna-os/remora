@@ -31,7 +31,11 @@ func SplitDigest(ref string) (name, digest string, ok bool) {
 	if i < 0 {
 		return ref, "", false
 	}
-	return ref[:i], ref[i+1:], true
+	name, digest = ref[:i], ref[i+1:]
+	if name == "" || digest == "" {
+		return ref, "", false
+	}
+	return name, digest, true
 }
 
 // LatestDigest asks the registry for the current digest behind ref.
