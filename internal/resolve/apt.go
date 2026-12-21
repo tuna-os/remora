@@ -119,7 +119,51 @@ func parseAptInstLine(line string) (pkg, ver string, ok bool) {
 	if end <= 0 {
 		return "", "", false
 	}
-	return pkg, inParen[:end], true
+	ver = inParen[:end]
+	if !validAptPackageName(pkg) || !validAptVersion(ver) {
+		return "", "", false
+	}
+	return pkg, ver, true
+}
+
+func validAptPackageName(pkg string) bool {
+	name, arch, hasArch := strings.Cut(pkg, ":")
+	if !validAptPackageToken(name, "+.-") {
+		return false
+	}
+	return !hasArch || validAptPackageToken(arch, "-")
+}
+
+func validAptPackageToken(token, extra string) bool {
+	if token == "" || !isAptLowerOrDigit(token[0]) {
+		return false
+	}
+	for i := 1; i < len(token); i++ {
+		c := token[i]
+		if !isAptLowerOrDigit(c) && !strings.ContainsRune(extra, rune(c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func validAptVersion(version string) bool {
+	if version == "" || version[0] < '0' || version[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(version); i++ {
+		c := version[i]
+		isAlpha := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && !strings.ContainsRune(".+:~-", rune(c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAptLowerOrDigit(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
 }
 
 func formatAptLockfile(specs []string) []byte {

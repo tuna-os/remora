@@ -105,6 +105,84 @@ Conf htop (3.4.1-5 Debian:13/trixie [amd64])
 	}
 }
 
+func FuzzParseAptSimulate(f *testing.F) {
+	for _, seed := range []string{
+		"Inst htop (3.4.1-5 Debian:13/trixie [amd64])\n",
+		"Inst libtinfo6 [6.5-1] (6.5-2 Debian:13/trixie [amd64])\n",
+		"Inst libhwloc15:amd64 (1:2.12.0~rc1-1 Debian:13/trixie [amd64])\n",
+		"Inst broken-line\n",
+		"Inst  (1.0 Debian:13/trixie [amd64])\n",
+		"Inst htop ()\n",
+		"Inst p (1)\n",
+		"Inst invalid! (1.0 Debian:13/trixie [amd64])\n",
+		"Inst htop (not-a-version Debian:13/trixie [amd64])\n",
+	} {
+		f.Add([]byte(seed))
+	}
+
+	f.Fuzz(func(t *testing.T, out []byte) {
+		specs, err := parseAptSimulate(out)
+		if err != nil {
+			return
+		}
+		if !slices.IsSorted(specs) {
+			t.Fatalf("successful result is not sorted: %q", specs)
+		}
+		for _, spec := range specs {
+			if !validAptLockSpec(spec) {
+				t.Fatalf("successful result contains invalid package spec %q", spec)
+			}
+		}
+	})
+}
+
+func validAptLockSpec(spec string) bool {
+	pkg, version, ok := strings.Cut(spec, "=")
+	if !ok || strings.Contains(version, "=") {
+		return false
+	}
+	name, arch, hasArch := strings.Cut(pkg, ":")
+	if !validAptToken(name, func(c byte) bool {
+		return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '.' || c == '-'
+	}) {
+		return false
+	}
+	if hasArch && !validAptToken(arch, func(c byte) bool {
+		return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-'
+	}) {
+		return false
+	}
+	if version == "" || version[0] < '0' || version[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(version); i++ {
+		c := version[i]
+		isAlpha := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '.' && c != '+' && c != ':' && c != '~' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validAptToken(token string, allowed func(byte) bool) bool {
+	if token == "" {
+		return false
+	}
+	first := token[0]
+	isLowerOrDigit := first >= 'a' && first <= 'z' || first >= '0' && first <= '9'
+	if !isLowerOrDigit {
+		return false
+	}
+	for i := 1; i < len(token); i++ {
+		if !allowed(token[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func TestResolveApt_WritesSortedLockfile(t *testing.T) {
 	binDir := t.TempDir()
 	argsLog := filepath.Join(t.TempDir(), "args.txt")
