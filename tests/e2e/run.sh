@@ -337,8 +337,11 @@ EOF
     staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'
 set -euo pipefail
 pkg="$1"
-remora list | grep -qx "$pkg"
-remora status | grep -q 'localhost/remora:latest'
+# Capture first: under pipefail, grep -q exiting early can kill remora with SIGPIPE.
+list_out=$(remora list)
+grep -qx "$pkg" <<<"$list_out"
+status_out=$(remora status)
+grep -q 'localhost/remora:latest' <<<"$status_out"
 bootc status --json | jq -e '
     .status.staged != null and
     .status.staged.image.image.image == "localhost/remora:latest" and
@@ -377,7 +380,8 @@ rpm -q "$pkg"
 command -v "$pkg" >/dev/null
 test "$(cat /etc/remora-e2e-marker)" = "remora-e2e-overlay-ok"
 test "$(cat /usr/share/remora-e2e-buildfile)" = "remora-e2e-buildfile-ok"
-remora status | grep -q 'localhost/remora:latest'
+status_out=$(remora status)
+grep -q 'localhost/remora:latest' <<<"$status_out"
 EOF
 
     step "Verifying no-op rebuild invariant on booted host..."

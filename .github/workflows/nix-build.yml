@@ -39,7 +39,7 @@ jobs:
           D="$RUNNER_TEMP/fixture"
           mkdir -p "$D"
           REV=$(git ls-remote https://github.com/NixOS/nixpkgs refs/heads/nixos-unstable | cut -f1)
-          printf '%s' "$REV" | grep -Eq '^[0-9a-f]{40}$'
+          grep -Eq '^[0-9a-f]{40}$' <<<"$REV"
           cat > "$D/remora.yaml" <<YAML
           base: quay.io/fedora/fedora-bootc
           package_manager: dnf
