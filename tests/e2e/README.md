@@ -4,13 +4,13 @@
 
 1. Builds a static `remora` binary (`CGO_ENABLED=0`).
 2. Installs `quay.io/fedora/fedora-bootc:latest` (with `sshd` enabled) onto a raw disk image via `bootc install to-disk`.
-3. Boots the disk in QEMU, copies `remora` into `/usr/local/bin/remora`, and runs `remora init`.
+3. Boots the disk in QEMU, where `remora` is already at `/usr/bin/remora` (the e2e base image `COPY`s it in at build time), and runs `remora init`.
 4. Adds a `system_files/` overlay and a `build_files/*.sh` script, then runs `remora install htop` (which builds the layered image with `podman build --timestamp 0` and stages it via `bootc switch`).
 5. Reboots the VM (asserting a new kernel `boot_id`) and verifies:
    - `bootc status` reports `localhost/remora:latest` with the expected digest,
    - `htop` is installed and on `PATH`,
    - the `system_files/` overlay and `build_files/` output landed in the booted image.
-6. Runs `remora build` again with unchanged inputs and verifies the local image digest is identical and `remora apply` stages no new deployment (the no-op rebuild invariant).
+6. Runs `remora build` again with unchanged inputs and verifies the local image digest is unchanged and `bootc status` shows no staged deployment (the no-op rebuild invariant). The check is skipped if the upstream base image moved mid-run.
 7. Exercises `remora enable` and `remora disable` against `remora-build.timer`.
 
 ## Prerequisites
