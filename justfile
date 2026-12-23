@@ -23,3 +23,7 @@ build:
 
 e2e:
     bash tests/e2e/run.sh
+
+# Mutation-test the core packages; fails below the efficacy threshold documented in CONTRIBUTING.md.
+mutate:
+    go run github.com/go-gremlins/gremlins/cmd/gremlins@v0.10.1 unleash --threshold-efficacy 90 ./internal/resolve ./internal/manifest ./internal/buildplan

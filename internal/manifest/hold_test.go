@@ -125,6 +125,15 @@ func TestLoadHoldRejectsMalformedAndUnsafeState(t *testing.T) {
 		{"invalid manifest digest", func(t *testing.T, dir string) {
 			writeRawHold(t, dir, `{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:abc","manifest_digest":"bad"}`)
 		}},
+		{"derived digest without algorithm", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, `{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":":abc"}`)
+		}},
+		{"derived digest without value", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, `{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:"}`)
+		}},
+		{"whitespace in base", func(t *testing.T, dir string) {
+			writeRawHold(t, dir, `{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:abc","base":"a b"}`)
+		}},
 		{"oversized file", func(t *testing.T, dir string) {
 			writeRawHold(t, dir, strings.Repeat(" ", maxHoldRecordSize+10))
 		}},
@@ -152,6 +161,45 @@ func TestLoadHoldRejectsMalformedAndUnsafeState(t *testing.T) {
 				t.Fatalf("LoadHold succeeded (%+v), want fail-closed error", hold)
 			}
 		})
+	}
+}
+
+func TestLoadHoldSizeLimit(t *testing.T) {
+	const rec = `{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:abc"}`
+	dir := t.TempDir()
+	atLimit := rec + strings.Repeat(" ", maxHoldRecordSize-len(rec))
+	writeRawHold(t, dir, atLimit)
+	if hold, err := LoadHold(dir); err != nil || hold == nil {
+		t.Errorf("LoadHold at the size limit = (%+v, %v), want the record", hold, err)
+	}
+	// One byte over must be an error, never a silently truncated read.
+	writeRawHold(t, dir, atLimit+" ")
+	if hold, err := LoadHold(dir); err == nil {
+		t.Errorf("LoadHold one byte over the limit = %+v, want error", hold)
+	}
+}
+
+// The hold directory is trusted state: following a symlink there would let
+// another location supply, or receive, the rollback record.
+func TestHoldRefusesSymlinkedDirectory(t *testing.T) {
+	target := t.TempDir()
+	const rec = `{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:abc"}`
+	writeRawHold(t, target, rec)
+	link := filepath.Join(t.TempDir(), "state")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if hold, err := LoadHold(link); err == nil {
+		t.Errorf("LoadHold through a symlinked directory = %+v, want error", hold)
+	}
+	if err := SaveHold(link, HoldRecord{DerivedDigest: "sha256:new"}); err == nil {
+		t.Error("SaveHold through a symlinked directory succeeded, want error")
+	}
+	if _, err := ClearHold(link); err == nil {
+		t.Error("ClearHold through a symlinked directory succeeded, want error")
+	}
+	if got, err := os.ReadFile(HoldPath(target)); err != nil || string(got) != rec {
+		t.Errorf("record behind the symlink changed: %q, %v", got, err)
 	}
 }
 

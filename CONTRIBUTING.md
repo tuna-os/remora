@@ -75,6 +75,24 @@ golangci-lint run
   go test ./... -count=1
   ```
 
+### Mutation testing
+
+```bash
+just mutate
+```
+
+`just mutate` runs [gremlins](https://github.com/go-gremlins/gremlins), at the
+version pinned in the `justfile`, against `internal/resolve`,
+`internal/manifest` and `internal/buildplan`. It changes the code one small
+piece at a time and checks that a test fails for each change. It takes a few
+minutes and is not part of `just check` or CI.
+
+The minimum test efficacy (killed mutants as a share of killed plus lived) is
+**90%**; below that the command fails. Each `LIVED` line in the output names a
+change no test noticed. Add a test for it when the change would alter
+behaviour. Some survivors are expected: they alter only log output, or are
+equivalent to the original code.
+
 ## Diagnostic Logging Contract
 
 `remora` emits structured diagnostic records via stdlib `log/slog` (`slog.NewTextHandler` on `stderr`) with no external telemetry exporter or separate logger abstraction package.
