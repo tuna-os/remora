@@ -90,6 +90,19 @@ func TestValidateRejectsUnknownPM(t *testing.T) {
 	}
 }
 
+func TestValidateImageTag(t *testing.T) {
+	for image, ok := range map[string]bool{
+		"":                        true,
+		"localhost/custom:v1":     true,
+		"localhost/custom tag":    false,
+		"localhost/custom:\"v1\"": false,
+	} {
+		if err := (&Manifest{Image: image}).Save(t.TempDir()); (err == nil) != ok {
+			t.Errorf("Save with image %q: err = %v, want ok = %v", image, err, ok)
+		}
+	}
+}
+
 func TestDefaults(t *testing.T) {
 	m := &Manifest{}
 	if m.ImageTag() != "localhost/remora:latest" {

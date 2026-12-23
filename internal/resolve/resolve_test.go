@@ -58,8 +58,9 @@ func TestClearMissingIsNotAnError(t *testing.T) {
 // previous lockfile in place.
 func TestResolveRejectsEmptyPackageList(t *testing.T) {
 	r, _ := For("dnf")
-	if err := r.Resolve("base@sha256:abc", t.TempDir(), nil); err == nil {
-		t.Fatal("expected an error resolving an empty package list")
+	err := r.Resolve("base@sha256:abc", t.TempDir(), nil)
+	if err == nil || !strings.Contains(err.Error(), "no packages to resolve") {
+		t.Fatalf("Resolve(nil) = %v, want the empty package list error", err)
 	}
 }
 
@@ -131,6 +132,33 @@ func TestDnfResolverAvailable_PodmanProbeFails(t *testing.T) {
 
 	if (dnfResolver{}).Available("base@sha256:abc") {
 		t.Error("Available with a failing probe: want false")
+	}
+}
+
+func TestDnfResolverAvailable_PodmanProbeSucceeds(t *testing.T) {
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "podman"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	if !(dnfResolver{}).Available("base@sha256:abc") {
+		t.Error("Available with a successful probe: want true")
+	}
+}
+
+// A failed publish must be reported, or the build would COPY a lockfile that
+// was never written, and must not leave its temp file in the state dir.
+func TestWriteAtomicReportsRenameFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.yaml")
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(path, []byte("content")); err == nil {
+		t.Error("writeAtomic onto a directory = nil, want error")
+	}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Errorf("temp file survived a failed writeAtomic: %v", err)
 	}
 }
 

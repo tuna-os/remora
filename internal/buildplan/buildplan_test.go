@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tuna-os/remora/internal/bootc"
 	"github.com/tuna-os/remora/internal/factory"
 	"github.com/tuna-os/remora/internal/manifest"
 	"github.com/tuna-os/remora/internal/resolve"
@@ -248,6 +249,43 @@ func TestResolveLockRespectsOptOut(t *testing.T) {
 	m := &manifest.Manifest{Packages: []string{"htop"}, Lockfile: boolPtr(false)}
 	if got := ResolveLock(dir, m, "base@sha256:abc", "dnf"); got != "" {
 		t.Errorf("lockfile: false must force the spec-list path, got %q", got)
+	}
+}
+
+// The resolver runs only when there are packages and lockfile is not opted
+// out, and a resolver that fails must not be reported as having produced a
+// lockfile: the Containerfile would COPY a file that does not exist.
+func TestResolveLockRunsResolverOnlyWhenWanted(t *testing.T) {
+	cases := []struct {
+		name string
+		m    *manifest.Manifest
+		runs bool
+	}{
+		{"no packages", &manifest.Manifest{}, false},
+		{"no packages, lockfile: true", &manifest.Manifest{Lockfile: boolPtr(true)}, false},
+		{"lockfile: false", &manifest.Manifest{Packages: []string{"htop"}, Lockfile: boolPtr(false)}, false},
+		{"lockfile unset", &manifest.Manifest{Packages: []string{"htop"}}, true},
+		{"lockfile: true", &manifest.Manifest{Packages: []string{"htop"}, Lockfile: boolPtr(true)}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			// The availability probe succeeds; the resolution itself fails.
+			called := filepath.Join(t.TempDir(), "called")
+			putOnPath(t, "podman", "#!/bin/sh\n: > "+called+"\ncase \"$*\" in *--assumeyes*) exit 1;; esac\nexit 0\n")
+			dir := t.TempDir()
+			if err := os.WriteFile(resolve.Path(dir), []byte("stale"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := ResolveLock(dir, c.m, "base@sha256:abc", "dnf"); got != "" {
+				t.Errorf("ResolveLock = %q, want the spec-list fallback", got)
+			}
+			if _, err := os.Stat(resolve.Path(dir)); !os.IsNotExist(err) {
+				t.Errorf("stale lockfile survived: %v", err)
+			}
+			if _, err := os.Stat(called); (err == nil) != c.runs {
+				t.Errorf("resolver ran = %v, want %v", err == nil, c.runs)
+			}
+		})
 	}
 }
 
@@ -694,6 +732,88 @@ func TestApplyPlanSwitchKeepsBaseHold(t *testing.T) {
 	}
 }
 
+// When the built image is already booted, the hold is lifted only once the
+// manifest inputs are known to differ from the rejected ones on the same base.
+// A switch to a new build never lifts a hold that protects a base.
+func TestApplyPlanNoopClearsHoldOnlyForChangedInputs(t *testing.T) {
+	const pin = "quay.io/fedora/fedora-bootc@sha256:pinned"
+	cases := []struct {
+		name   string
+		booted string
+		hold   manifest.HoldRecord
+		want   bool
+	}{
+		{"same base, changed inputs", "sha256:built", manifest.HoldRecord{Base: pin, ManifestDigest: "sha256:oldinputs"}, true},
+		{"other base", "sha256:built", manifest.HoldRecord{Base: "quay.io/fedora/fedora-bootc@sha256:other", ManifestDigest: "sha256:oldinputs"}, false},
+		{"rejected inputs unknown", "sha256:built", manifest.HoldRecord{Base: pin}, false},
+		{"rejected base unknown", "sha256:built", manifest.HoldRecord{ManifestDigest: "sha256:oldinputs"}, false},
+		{"same base, changed inputs, not booted", "sha256:old", manifest.HoldRecord{Base: pin, ManifestDigest: "sha256:oldinputs"}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := manifest.SaveBase(dir, pin); err != nil {
+				t.Fatal(err)
+			}
+			c.hold.DerivedDigest = "sha256:rejected"
+			if err := manifest.SaveHold(dir, c.hold); err != nil {
+				t.Fatal(err)
+			}
+			putOnPath(t, "podman", "#!/bin/sh\necho sha256:built\n")
+			bootcStatus(t, "", c.booted)
+			plan, err := ApplyPlan(dir, &manifest.Manifest{Packages: []string{"htop"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			noop := c.booted == "sha256:built"
+			if plan.Noop != noop || plan.Held || plan.ClearHold != c.want {
+				t.Errorf("plan = %+v, want Noop = %v, not Held, ClearHold = %v", plan, noop, c.want)
+			}
+		})
+	}
+}
+
+// Picking the wrong digest here would hold the good image, or roll back onto
+// the rejected one.
+func TestPlanRollbackTarget(t *testing.T) {
+	dep := func(digest string) *bootc.Deployment { return &bootc.Deployment{ImageDigest: digest} }
+	cases := []struct {
+		name   string
+		status bootc.Status
+		local  string
+		want   string // "" means an error
+		run    bool
+	}{
+		{"queued: booted is rejected", bootc.Status{RollbackQueued: true, Booted: dep("booted")}, "local", "booted", false},
+		{"queued: booted digest unknown", bootc.Status{RollbackQueued: true, Booted: dep("")}, "local", "local", false},
+		{"queued: nothing booted", bootc.Status{RollbackQueued: true}, "local", "local", false},
+		{"queued: no digest at all", bootc.Status{RollbackQueued: true}, "", "", false},
+		{"already rolled back", bootc.Status{Booted: dep("good"), Rollback: dep("local")}, "local", "local", false},
+		{"rollback slot is not the local build", bootc.Status{Booted: dep("booted"), Rollback: dep("good")}, "local", "booted", true},
+		{"booted and rollback both the local build", bootc.Status{Booted: dep("local"), Rollback: dep("local")}, "local", "local", true},
+		{"no local build, digests unknown", bootc.Status{Booted: dep("booted"), Rollback: dep("")}, "", "booted", true},
+		{"no rollback deployment", bootc.Status{Booted: dep("booted")}, "local", "", false},
+		{"local build staged", bootc.Status{Staged: dep("local"), Booted: dep("booted"), Rollback: dep("good")}, "local", "local", true},
+		{"local build staged, also in rollback slot", bootc.Status{Staged: dep("local"), Booted: dep("booted"), Rollback: dep("local")}, "local", "local", true},
+		{"local build staged, nothing booted", bootc.Status{Staged: dep("local"), Rollback: dep("good")}, "local", "local", true},
+		{"other image staged", bootc.Status{Staged: dep("staged"), Booted: dep("booted"), Rollback: dep("good")}, "local", "booted", true},
+		{"staged digest unknown, no local build", bootc.Status{Staged: dep(""), Booted: dep("booted"), Rollback: dep("good")}, "", "booted", true},
+		{"nothing booted or staged", bootc.Status{Rollback: dep("local")}, "local", "", false},
+		{"booted digest unknown", bootc.Status{Booted: dep(""), Rollback: dep("good")}, "", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, run, err := planRollbackTarget(c.status, c.local)
+			if (err != nil) != (c.want == "") {
+				t.Fatalf("err = %v, want digest %q", err, c.want)
+			}
+			if got != c.want || run != c.run {
+				t.Errorf("got (%q, %v), want (%q, %v)", got, run, c.want, c.run)
+			}
+		})
+	}
+}
+
 func TestRollbackRefusesWhenHoldExistsAndNoneQueued(t *testing.T) {
 	dir := t.TempDir()
 	m := &manifest.Manifest{Base: "quay.io/fedora/fedora-bootc", Packages: []string{"htop"}}
@@ -813,7 +933,7 @@ func TestRollbackRecordsHoldAndRestoresOnBootcFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
-	if !res.ExecutedBootcRollback || res.Record.DerivedDigest != "sha256:badderived" {
+	if !res.ExecutedBootcRollback || !res.RollbackQueued || res.Record.Created == "" || res.Record.DerivedDigest != "sha256:badderived" {
 		t.Errorf("unexpected RollbackResult: %+v", res)
 	}
 	logBytes, err := os.ReadFile(argsLog)

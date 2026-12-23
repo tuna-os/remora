@@ -266,3 +266,45 @@ func TestResolveApt_PodmanFailure(t *testing.T) {
 		t.Errorf("failed resolution must not write lockfile: %v", err)
 	}
 }
+
+// The parsed name and version are written into the lockfile that the build
+// passes to apt-get, so the accepted character set is checked at its edges.
+func TestParseAptSimulateTokenCharset(t *testing.T) {
+	inst := func(pkg, ver string) []byte {
+		return []byte("Inst " + pkg + " (" + ver + " Debian:13/trixie [amd64])\n")
+	}
+	for _, c := range []struct{ pkg, ver string }{
+		{"az09+.-az", "1.0"},
+		{"zlib1g", "0"},
+		{"0ad", "9"},
+		{"9base", "0azAZ09.+:~-z"},
+		{"htop:amd64", "1Z"},
+	} {
+		got, err := parseAptSimulate(inst(c.pkg, c.ver))
+		if err != nil {
+			t.Errorf("%s=%s rejected: %v", c.pkg, c.ver, err)
+			continue
+		}
+		if want := []string{c.pkg + "=" + c.ver}; !slices.Equal(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	}
+	for _, c := range []struct{ pkg, ver string }{
+		{"+htop", "1.0"},
+		{"-htop", "1.0"},
+		{"Htop", "1.0"},
+		{"ht_op", "1.0"},
+		{"htop:", "1.0"},
+		{"htop", "a1"},
+		{"htop", "-1"},
+		{"htop", ":1"},
+		{"htop", "1!0"},
+		{"htop", "1_0"},
+		{"htop", "1{0"},
+		{"htop", "1@0"},
+	} {
+		if got, err := parseAptSimulate(inst(c.pkg, c.ver)); err == nil {
+			t.Errorf("%s=%s accepted as %v, want an error", c.pkg, c.ver, got)
+		}
+	}
+}
