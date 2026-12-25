@@ -124,13 +124,17 @@ prepare_base_image() {
 
     step "Building SSH-enabled base image ($INSTALL_IMAGE)..."
     local cf="$WORK_DIR/Containerfile.e2e-base"
+    # boot.automount: the installed disk has no separate /boot partition, so
+    # ostree before 2026.7 can fail to finalize the staged deployment at reboot
+    # (https://github.com/bootc-dev/bootc/issues/2402). Remove the mask once
+    # the base image ships ostree 2026.7.
     cat > "$cf" <<EOF
 FROM $BASE_IMAGE
 COPY remora /usr/bin/remora
 RUN chmod 0755 /usr/bin/remora && systemctl enable sshd && \\
     mkdir -p /etc/ssh/sshd_config.d && \\
     printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/90-e2e.conf && \\
-    systemctl mask bootc-fetch-apply-updates.timer
+    systemctl mask bootc-fetch-apply-updates.timer boot.automount
 EOF
     sudo podman build --quiet -t "$INSTALL_IMAGE" -f "$cf" "$WORK_DIR"
 }
