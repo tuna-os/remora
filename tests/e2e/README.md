@@ -4,7 +4,7 @@
 
 1. Builds a static `remora` binary (`CGO_ENABLED=0`).
 2. Installs `quay.io/fedora/fedora-bootc:latest` (with `sshd` enabled) onto a raw disk image via `bootc install to-disk`.
-3. Boots the disk in QEMU, where `remora` is already at `/usr/bin/remora` (the e2e base image `COPY`s it in at build time), and runs `remora init`.
+3. Boots the disk in QEMU, where `remora` is already at `/usr/local/bin/remora` (the e2e base image installs it there at build time, so that it survives the rebase), and runs `remora init`.
 4. Adds a `system_files/` overlay and a `build_files/*.sh` script, then runs `remora install htop` (which builds the layered image with `podman build --timestamp 0` and stages it via `bootc switch`).
 5. Reboots the VM (asserting a new kernel `boot_id`), waits for boot to finish, including the boot-time `remora-build.service`, and verifies:
    - `bootc status` reports `localhost/remora:latest@sha256:…` with the expected digest,

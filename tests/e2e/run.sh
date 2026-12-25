@@ -155,10 +155,14 @@ prepare_base_image() {
     local cf="$WORK_DIR/Containerfile.e2e-base"
     cat > "$cf" <<EOF
 FROM $BASE_IMAGE
-COPY remora /usr/bin/remora
+COPY remora /tmp/remora
+# The layered image is built from $BASE_IMAGE, which has no remora. /usr/local
+# is machine-local, so the binary survives the rebase there.
+RUN mkdir -p "\$(readlink -m /usr/local/bin)" && \\
+    install -m 0755 /tmp/remora /usr/local/bin/remora && rm /tmp/remora
 # systemd-gpt-auto-generator can automount the ESP over /boot, and its idle
 # timeout then keeps a staged deployment from being applied at shutdown.
-RUN chmod 0755 /usr/bin/remora && systemctl enable sshd && \\
+RUN systemctl enable sshd && \\
     mkdir -p /etc/ssh/sshd_config.d && \\
     printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/90-e2e.conf && \\
     systemctl mask bootc-fetch-apply-updates.timer && \\

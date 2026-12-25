@@ -247,6 +247,28 @@ cat "$WORK_DIR/Containerfile.e2e-base"
 	t.Errorf("exit %d, no RUN instruction masks boot.automount:\n%s", code, out)
 }
 
+// The layered image is built from the upstream base, which has no remora, so a
+// binary in the installed image's /usr is gone after the reboot. It has to go
+// to the documented machine-local path, which a rebase keeps.
+func TestBaseImageInstallsRemoraWhereARebaseKeepsIt(t *testing.T) {
+	out, code := runScript(t, map[string]string{"sudo": `:`}, `pull_with_retries() { :; }
+prepare_base_image
+cat "$WORK_DIR/Containerfile.e2e-base"
+`)
+	for _, want := range []string{
+		// /usr/local links into /var, where the target may not exist yet.
+		`mkdir -p "$(readlink -m /usr/local/bin)"`,
+		"install -m 0755 /tmp/remora /usr/local/bin/remora",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("exit %d, Containerfile lacks %q:\n%s", code, want, out)
+		}
+	}
+	if strings.Contains(out, "/usr/bin/remora") {
+		t.Errorf("Containerfile puts remora in the image's /usr:\n%s", out)
+	}
+}
+
 // runScript sources run.sh without its final main call, replaces the SSH link
 // with a local shell, puts the stubs first on PATH and runs body. It returns the
 // combined output and the exit status, including what the EXIT trap printed.
