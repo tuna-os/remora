@@ -172,7 +172,8 @@ prepare_base_image() {
     step "Building SSH-enabled base image ($INSTALL_IMAGE)..."
     local cf="$WORK_DIR/Containerfile.e2e-base"
     # boot.automount: the installed disk has no separate /boot partition, so
-    # ostree before 2026.7 can fail to finalize the staged deployment at reboot
+    # systemd-gpt-auto-generator automounts the ESP over /boot, and ostree before
+    # 2026.7 can then fail to finalize the staged deployment at reboot
     # (https://github.com/bootc-dev/bootc/issues/2402). Remove the mask once
     # the base image ships ostree 2026.7.
     cat > "$cf" <<EOF
@@ -182,8 +183,6 @@ COPY remora /tmp/remora
 # puts the binary in the overlay of the layered image.
 RUN mkdir -p "\$(readlink -m /usr/local/bin)" && \\
     install -m 0755 /tmp/remora /usr/local/bin/remora && rm /tmp/remora
-# systemd-gpt-auto-generator can automount the ESP over /boot, and its idle
-# timeout then keeps a staged deployment from being applied at shutdown.
 RUN systemctl enable sshd && \\
     mkdir -p /etc/ssh/sshd_config.d && \\
     printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/90-e2e.conf && \\

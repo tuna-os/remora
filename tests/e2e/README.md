@@ -17,7 +17,7 @@ A failed VM step ends the log with the reason (the step, and the failed command 
 
 If a successful rebuild left the wrong result (the no-op check, or a deployment staged after the reboot), the annotation and the log show both digests, which values of the image manifest and config differ from the first boot, what changed in `/etc/remora`, which build steps of this boot used podman's cache, and which image layers differ.
 
-As a workaround, the e2e base image masks `boot.automount`, which is suspected of covering `/boot` so that a staged deployment is not applied at shutdown.
+The e2e base image masks `boot.automount`. The installed disk has no separate `/boot` partition, so ostree before 2026.7 can otherwise fail to finalize a staged deployment at reboot ([bootc#2402](https://github.com/bootc-dev/bootc/issues/2402)).
 
 ## Prerequisites
 

@@ -10,8 +10,7 @@ import (
 
 // The layered image is built from the registry base, not from the e2e base, so
 // it only has remora if the overlay carries it. The booted checks and the build
-// units run /usr/local/bin/remora, the
-// documented install path.
+// units run /usr/local/bin/remora, the documented install path.
 func TestSetupCarriesRemoraIntoLayeredImage(t *testing.T) {
 	script, err := os.ReadFile("run.sh")
 	if err != nil {
