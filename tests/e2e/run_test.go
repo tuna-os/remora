@@ -300,7 +300,9 @@ func runScript(t *testing.T, stubs map[string]string, body string) (string, int)
 	cmd := exec.Command("bash", "-s")
 	cmd.Env = append(os.Environ(),
 		"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"WORK_DIR="+dir, "KEEP_WORK_DIR=1", "FAILURE_FILE="+filepath.Join(dir, "failed"))
+		"WORK_DIR="+dir, "KEEP_WORK_DIR=1", "FAILURE_FILE="+filepath.Join(dir, "failed"),
+		// CI sets it; a test that wants annotations sets it in body.
+		"GITHUB_ACTIONS=")
 	cmd.Stdin = strings.NewReader(lib + `
 vm_ssh() { bash -c "$*"; }
 kill() { :; }
@@ -438,6 +440,33 @@ EOF
 
 	out, code = runScript(t, stubs, "QEMU_PID=1\nexit 0\n")
 	if code != 0 || strings.Contains(out, "journal") || strings.Contains(out, "FAILED") {
+		t.Errorf("successful run: exit %d, output:\n%s", code, out)
+	}
+}
+
+// The check run shows error annotations, so on GitHub Actions the reason has to
+// be one, with the characters that the runner reads as its own escaped.
+func TestFailureReasonIsAnnotatedOnGitHubActions(t *testing.T) {
+	// The step holds a literal %, CR and LF.
+	const body = "step $'at 100%\\r\\nof %0A'\nexit 7\n"
+	for env, want := range map[string]string{
+		"export GITHUB_ACTIONS=true\n": "::error::[e2e FAILED] during host step: at 100%25%0D%0Aof %250A\n",
+		"unset GITHUB_ACTIONS\n":       "\n[e2e FAILED] during host step: at 100%\r\nof %0A\n",
+	} {
+		out, code := runScript(t, nil, env+body)
+		if code != 7 {
+			t.Errorf("%q: exit = %d, want 7\n%s", env, code, out)
+		}
+		if !strings.HasSuffix(out, want) {
+			t.Errorf("%q: output does not end with %q:\n%q", env, want, out)
+		}
+		if annotated := strings.Contains(out, "::error::"); annotated != strings.HasPrefix(want, "::error::") {
+			t.Errorf("%q: annotated = %v:\n%q", env, annotated, out)
+		}
+	}
+
+	out, code := runScript(t, nil, "export GITHUB_ACTIONS=true\nexit 0\n")
+	if code != 0 || strings.Contains(out, "::error::") {
 		t.Errorf("successful run: exit %d, output:\n%s", code, out)
 	}
 }

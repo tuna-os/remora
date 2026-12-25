@@ -59,6 +59,18 @@ EOF
     vm_ssh "journalctl -b -1 -u ostree-finalize-staged.service --no-pager -n 20 | cut -c1-250" >&2 || true
 }
 
+# On GitHub Actions the reason is an error annotation, readable from the check
+# run without the log. The runner decodes %25, %0D and %0A.
+report_failure() {
+    local reason="$1"
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        reason=${reason//\%/%25}
+        reason=${reason//$'\r'/%0D}
+        reason="::error::${reason//$'\n'/%0A}"
+    fi
+    printf '%s\n' "$reason" >&2
+}
+
 cleanup() {
     # $? is the status the script is exiting with. The checks run in the VM are
     # silent, so on failure show its state before it is stopped.
@@ -92,7 +104,7 @@ cleanup() {
     fi
     # Last, so that the job log ends with the reason.
     if [ "$status" -ne 0 ]; then
-        printf '%s\n' "${failure:-[e2e FAILED] during host step: $last_step}" >&2
+        report_failure "${failure:-[e2e FAILED] during host step: $last_step}"
     fi
 }
 trap cleanup EXIT
