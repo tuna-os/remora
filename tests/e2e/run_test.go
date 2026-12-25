@@ -230,6 +230,23 @@ func TestMovedBaseAllowsStagedDeployment(t *testing.T) {
 	}
 }
 
+// An automounted ESP over /boot can keep a staged deployment from being applied
+// at shutdown, so the installed image must mask it.
+func TestBaseImageMasksBootAutomount(t *testing.T) {
+	out, code := runScript(t, map[string]string{"sudo": `:`}, `pull_with_retries() { :; }
+prepare_base_image
+cat "$WORK_DIR/Containerfile.e2e-base"
+`)
+	// Join continued lines, as the image build does.
+	joined := strings.ReplaceAll(out, "\\\n", "")
+	for _, line := range strings.Split(joined, "\n") {
+		if strings.HasPrefix(line, "RUN ") && strings.Contains(line, "systemctl mask boot.automount") {
+			return
+		}
+	}
+	t.Errorf("exit %d, no RUN instruction masks boot.automount:\n%s", code, out)
+}
+
 // runScript sources run.sh without its final main call, replaces the SSH link
 // with a local shell, puts the stubs first on PATH and runs body. It returns the
 // combined output and the exit status, including what the EXIT trap printed.
@@ -334,6 +351,9 @@ func TestFailureReasonEndsTheLog(t *testing.T) {
 		"bootc": `echo '{"status":{"staged":null,"booted":{"image":{"image":{"image":"ref-b"},` +
 			`"imageDigest":"sha256:b"}},"rollback":{"image":{"image":{"image":"ref-r"},"imageDigest":"sha256:r"}}}}}'`,
 		"podman": `echo sha256:local`,
+		// A masked unit makes is-enabled exit non-zero.
+		"findmnt":   `echo "findmnt $*"; printf '%0400d\n' 0`,
+		"systemctl": `echo "systemctl $*"; printf '%0400d\n' 0; exit 1`,
 	}
 	out, code := runScript(t, stubs, `QEMU_PID=1
 vm_check booted <<'EOF'
@@ -356,6 +376,9 @@ EOF
 		"booted: ref-b sha256:b",
 		"rollback: ref-r sha256:r",
 		"localhost/remora:latest: sha256:local",
+		// The mount layout, which the shutdown failure below depends on.
+		"findmnt -R /boot",
+		"systemctl is-enabled boot.automount",
 		// Why a deployment staged before the reboot was not applied.
 		"journal -b -1 -u ostree-finalize-staged.service --no-pager -n 20",
 		"Stopping QEMU",
@@ -368,12 +391,12 @@ EOF
 		rest = after
 	}
 	if strings.Contains(out, strings.Repeat("0", 251)) {
-		t.Errorf("journal lines are not cut to 250 columns:\n%s", out)
+		t.Errorf("diagnostic lines are not cut to 250 columns:\n%s", out)
 	}
 
 	// With no failed VM check, and with every diagnostic failing, the log ends
 	// with the last host step and the exit status is unchanged.
-	broken := map[string]string{"journalctl": "exit 1", "bootc": "exit 1", "podman": "exit 1", "jq": "exit 1"}
+	broken := map[string]string{"journalctl": "exit 1", "bootc": "exit 1", "podman": "exit 1", "jq": "exit 1", "findmnt": "exit 1", "systemctl": "exit 1"}
 	out, code = runScript(t, broken, "QEMU_PID=1\nstep 'Doing a host step...'\nexit 7\n")
 	if code != 7 {
 		t.Errorf("exit = %d, want 7\n%s", code, out)

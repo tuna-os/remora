@@ -13,7 +13,9 @@
 6. Runs `remora build` again with unchanged inputs and verifies the local image digest is unchanged and `bootc status` shows no staged deployment (the no-op rebuild invariant). The digest check is skipped if the upstream base image moved mid-run. The staged-deployment checks here and in step 5 are skipped if it moved at any time since the install.
 7. Exercises `remora enable` and `remora disable` against `remora-build.timer`.
 
-On failure the log ends with the failed check (or the last host step), after the service journal tail, a short deployment summary and the previous boot's `ostree-finalize-staged.service` journal.
+On failure the log ends with the failed check (or the last host step), after the service journal tail, a short deployment summary and the previous boot's `ostree-finalize-staged.service` journal; before that journal it shows the `/boot` mounts and the state of `boot.automount`.
+
+As a workaround, the e2e base image masks `boot.automount`, which is suspected of covering `/boot` so that a staged deployment is not applied at shutdown.
 
 ## Prerequisites
 

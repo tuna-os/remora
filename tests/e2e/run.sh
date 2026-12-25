@@ -53,6 +53,8 @@ bootc status --json | jq -r '.status as $s | ("staged", "booted", "rollback")
     | "\(.): \($s[.].image.image.image // "none") \($s[.].image.imageDigest // "")"' | cut -c1-250
 echo "localhost/remora:latest: $(podman inspect --format '{{.Digest}}' localhost/remora:latest)"
 EOF
+    # An automount over /boot can stop a staged deployment from being applied.
+    vm_ssh "{ findmnt -R /boot; systemctl is-enabled boot.automount; } | cut -c1-250" >&2 || true
     # A staged deployment is applied at shutdown, so this is the previous boot.
     vm_ssh "journalctl -b -1 -u ostree-finalize-staged.service --no-pager -n 20 | cut -c1-250" >&2 || true
 }
@@ -154,10 +156,13 @@ prepare_base_image() {
     cat > "$cf" <<EOF
 FROM $BASE_IMAGE
 COPY remora /usr/bin/remora
+# systemd-gpt-auto-generator can automount the ESP over /boot, and its idle
+# timeout then keeps a staged deployment from being applied at shutdown.
 RUN chmod 0755 /usr/bin/remora && systemctl enable sshd && \\
     mkdir -p /etc/ssh/sshd_config.d && \\
     printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/90-e2e.conf && \\
-    systemctl mask bootc-fetch-apply-updates.timer
+    systemctl mask bootc-fetch-apply-updates.timer && \\
+    systemctl mask boot.automount
 # Keep the journal across the reboot, for diagnostics of a failed run.
 RUN mkdir -p /etc/systemd/journald.conf.d && \\
     printf '[Journal]\nStorage=persistent\n' > /etc/systemd/journald.conf.d/90-e2e.conf
