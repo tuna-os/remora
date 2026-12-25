@@ -334,8 +334,9 @@ EOF
 
     step "Verifying staged deployment before reboot..."
     local staged_digest
-    staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'
-set -euo pipefail
+    if ! staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'
+# -x names the failing assertion; the checks themselves are silent.
+set -euxo pipefail
 pkg="$1"
 # Capture first: under pipefail, grep -q exiting early can kill remora with SIGPIPE.
 list_out=$(remora list)
@@ -353,7 +354,10 @@ test -n "$local_digest"
 test "$local_digest" = "$staged_digest"
 printf '%s' "$staged_digest"
 EOF
-    )
+    ); then
+        vm_ssh "bootc status --json; podman images --digests; journalctl -u remora-build.service --no-pager | tail -n 100" >&2 || true
+        die "staged deployment verification failed"
+    fi
     step "Staged deployment digest: $staged_digest"
 
     step "Rebooting VM into layered remora image..."
