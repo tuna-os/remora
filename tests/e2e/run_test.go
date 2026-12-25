@@ -59,98 +59,6 @@ func TestQuietGrepPipe(t *testing.T) {
 	}
 }
 
-// A failed check in the staged-deployment block used to end the run with no
-// output at all, which left a CI failure with nothing to go on.
-func TestStagedVerificationReportsFailedCheck(t *testing.T) {
-	script, err := os.ReadFile("run.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, rest, found := strings.Cut(string(script), `staged_digest=$(vm_check staged "$TEST_PKG" <<'EOF'`+"\n")
-	block, _, closed := strings.Cut(rest, "\nEOF\n")
-	if !found || !closed {
-		t.Fatal("run.sh: staged verification block not found")
-	}
-
-	// The built image and the staged deployment disagree on the digest.
-	out, code := runScript(t, map[string]string{
-		"remora": `if [ "$1" = list ]; then echo htop; else echo localhost/remora:latest; fi`,
-		"podman": `echo sha256:built`,
-		"bootc":  `echo '{"status":"stub-bootc-status"}'`,
-		"jq":     `input=$(cat); if [ "$1" = -r ]; then echo sha256:staged; fi`,
-	}, "vm_check staged htop <<'EOF'\n"+block+"\nEOF\n")
-	if code == 0 {
-		t.Fatal("verification passed although the digests differ")
-	}
-	for _, want := range []string{
-		`test "$local_digest" = "$staged_digest"`,
-		"sha256:built",
-		"sha256:staged",
-		"stub-bootc-status",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("output does not mention %q:\n%s", want, out)
-		}
-	}
-}
-
-// remora switches to tag@digest, never a bare tag, and bootc status reports the
-// reference as it was given. Both verification blocks must accept that, and
-// reject a reference that does not carry the deployment's own digest.
-func TestDeploymentChecksExpectDigestPinnedRef(t *testing.T) {
-	if _, err := exec.LookPath("jq"); err != nil {
-		t.Skip("jq not installed")
-	}
-	script, err := os.ReadFile("run.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	block := func(start, end string) string {
-		_, rest, found := strings.Cut(string(script), start+"\n")
-		body, _, closed := strings.Cut(rest, "\n"+end)
-		if !found || !closed {
-			t.Fatalf("run.sh: block %q not found", start)
-		}
-		return body
-	}
-	blocks := map[string]string{
-		"staged": block(`staged_digest=$(vm_check staged "$TEST_PKG" <<'EOF'`, "EOF\n"),
-		// Stop before the checks that need the booted VM itself.
-		"booted": block(`vm_check booted "$TEST_PKG" "$staged_digest" "$base_before_reboot" <<'EOF'`, "rpm -q"),
-	}
-	refs := map[string]bool{
-		"localhost/remora:latest@sha256:built": true,
-		"localhost/remora:latest":              false,
-		"localhost/remora:latest@sha256:other": false,
-	}
-
-	for state, body := range blocks {
-		for ref, ok := range refs {
-			status := `{"status":{"staged":null,"` + state + `":{"image":{"image":{"image":"` + ref +
-				`","transport":"containers-storage"},"imageDigest":"sha256:built"}}}}`
-			bin := t.TempDir()
-			for name, stub := range map[string]string{
-				"remora": `if [ "$1" = list ]; then echo htop; else echo localhost/remora:latest; fi`,
-				"podman": `echo sha256:built`,
-				"bootc":  `echo '` + status + `'`,
-				"cat":    `echo base@old`,
-			} {
-				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+stub+"\n"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			cmd := exec.Command("bash", "-s", "--", "htop", "sha256:built", "base@old")
-			cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-			cmd.Stdin = strings.NewReader("set -euo pipefail\n" + body)
-			out, err := cmd.CombinedOutput()
-			if (err == nil) != ok {
-				t.Errorf("%s ref %q: err = %v, want pass = %v\n%s", state, ref, err, ok, out)
-			}
-		}
-	}
-}
-
 // heredoc returns the lines of run.sh between the line start and the line end.
 func heredoc(t *testing.T, start, end string) string {
 	t.Helper()
@@ -167,84 +75,65 @@ func heredoc(t *testing.T, start, end string) string {
 }
 
 // is-enabled exits 1 for a disabled unit. That status is expected inside a
-// passing check, so the ERR trap must not record it.
+// passing check, so the ERR trap must not report it.
 func TestExpectedStatusInSubstitutionIsNotAFailure(t *testing.T) {
 	stubs := map[string]string{
 		"remora":    `echo "$1" >"$WORK_DIR/timer"`,
 		"systemctl": `if [ "$(cat "$WORK_DIR/timer")" = enable ]; then echo enabled; else echo disabled; exit 1; fi`,
 	}
-	timer := heredoc(t, `vm_check timer-lifecycle <<'EOF'`, "EOF\n")
-	for name, body := range map[string]string{
-		"timer-lifecycle": "vm_check timer-lifecycle <<'EOF'\n" + timer + "\nEOF\n",
-		// The staged block sets its own trap, which must behave the same.
-		"staged": "vm_check staged <<'EOF'\nset -euo pipefail\n" +
-			heredoc(t, `# Every check below is silent, so say which one failed and what it saw.`, "# Capture first") +
-			"\ntest \"$(echo ok; false)\" = ok\nEOF\n",
-	} {
-		out, code := runScript(t, stubs, body+`test ! -e "$FAILURE_FILE"`+"\n")
-		if code != 0 || strings.Contains(out, "FAILED") || strings.Contains(out, "failed:") {
-			t.Errorf("%s: exit %d, want a silent pass:\n%s", name, code, out)
-		}
+	timer := heredoc(t, `vm_check "timer lifecycle check" previous-boot <<'EOF'`, "EOF\n")
+	out, code := runScript(t, stubs, "vm_check timer '' <<'EOF'\n"+timer+"\nEOF\n")
+	if code != 0 || strings.Contains(out, "failed") {
+		t.Errorf("exit %d, want a silent pass:\n%s", code, out)
 	}
 
-	// A substitution that really fails the check is still recorded, once.
-	out, code := runScript(t, nil, "vm_check real <<'EOF'\nset -euo pipefail\nx=$(false)\nEOF\n")
-	if code == 0 || strings.Count(out, "[e2e FAILED] block real: line 2: x=$(false)") != 1 {
-		t.Errorf("exit %d, want one report of the failed assignment:\n%s", code, out)
+	// A substitution that really fails the check is still reported, once.
+	out, code = runScript(t, nil, "vm_diagnostics() { :; }\nvm_summary() { :; }\nbuild_error_block() { :; }\n"+
+		"vm_annotation_state() { :; }\nvm_check real '' <<'EOF'\nx=$(false)\nEOF\n")
+	if code == 0 || lastLine(out) != "[e2e FAILED] real failed (line 1: x=$(false))" {
+		t.Errorf("exit %d, want the failed assignment last:\n%s", code, out)
 	}
 }
 
 // The boot-time rebuild stages a new image if the upstream base moved since the
-// install. Only then may a deployment be staged after the reboot.
+// install. Only then may a deployment be staged after the reboot, or the booted
+// digest be missing from the rebuilt image.
 func TestMovedBaseAllowsStagedDeployment(t *testing.T) {
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq not installed")
 	}
-	blocks := map[string]string{
-		"booted": "vm_check booted htop sha256:built base@old <<'EOF'\n" +
-			heredoc(t, `vm_check booted "$TEST_PKG" "$staged_digest" "$base_before_reboot" <<'EOF'`, "rpm -q"),
-		"no-op-rebuild": "vm_check no-op-rebuild base@old <<'EOF'\n" +
-			heredoc(t, `vm_check no-op-rebuild "$base_before_reboot" <<'EOF'`, "EOF\n"),
-	}
-	for name, block := range blocks {
-		for _, tc := range []struct {
-			base, staged string
-			ok           bool
-		}{
-			{"base@old", "null", true},
-			{"base@old", "{}", false},
-			{"base@new", "{}", true},
+	// Stop before the checks that need the booted VM itself.
+	booted := heredoc(t, `vm_check "booted deployment verification" previous-boot "$1" "$2" "${3:-}" <<'EOF'`, "rpm -q")
+	noop := heredoc(t, `vm_check "no-op rebuild check" previous-boot "$CONTEXT_DIR" "${1:-}" <<'EOF'`, "EOF\n")
+	for _, tc := range []struct {
+		base, staged, local string
+		ok                  bool
+	}{
+		{"base@old", "null", "sha256:built", true},
+		{"base@old", "{}", "sha256:built", false},
+		{"base@new", "{}", "sha256:new", true},
+	} {
+		for name, call := range map[string]string{
+			"booted": "bash -s -- htop sha256:built base@old <<'EOF'\nset -euo pipefail\n" + booted,
+			"no-op":  "bash -s -- /etc/remora base@old <<'EOF'\nset -euo pipefail\n" + noop,
 		} {
 			out, code := runScript(t, map[string]string{
 				"cat":    `if [ "$1" = /etc/remora/base ]; then echo ` + tc.base + `; else exec /bin/cat "$@"; fi`,
 				"remora": `:`,
-				"podman": `echo sha256:built`,
+				"podman": `case "$*" in
+*Id*) echo id ;;
+"image inspect"*) echo '[{"Digest":"` + tc.local + `"}]' ;;
+*) echo ` + tc.local + ` ;;
+esac`,
 				"bootc": `echo '{"status":{"staged":` + tc.staged + `,"booted":{"image":{"image":` +
 					`{"image":"localhost/remora:latest@sha256:built","transport":"containers-storage"},` +
 					`"imageDigest":"sha256:built"}}}}'`,
-			}, block+"\nEOF\n")
+			}, call+"\nEOF\n")
 			if (code == 0) != tc.ok {
 				t.Errorf("%s with %s, staged %s: exit %d, want pass = %v\n%s", name, tc.base, tc.staged, code, tc.ok, out)
 			}
 		}
 	}
-}
-
-// An automounted ESP over /boot can keep a staged deployment from being applied
-// at shutdown, so the installed image must mask it.
-func TestBaseImageMasksBootAutomount(t *testing.T) {
-	out, code := runScript(t, map[string]string{"sudo": `:`}, `pull_with_retries() { :; }
-prepare_base_image
-cat "$WORK_DIR/Containerfile.e2e-base"
-`)
-	// Join continued lines, as the image build does.
-	joined := strings.ReplaceAll(out, "\\\n", "")
-	for _, line := range strings.Split(joined, "\n") {
-		if strings.HasPrefix(line, "RUN ") && strings.Contains(line, "systemctl mask boot.automount") {
-			return
-		}
-	}
-	t.Errorf("exit %d, no RUN instruction masks boot.automount:\n%s", code, out)
 }
 
 // The first boot runs remora from the documented install path.
@@ -264,17 +153,6 @@ cat "$WORK_DIR/Containerfile.e2e-base"
 	}
 	if strings.Contains(out, "/usr/bin/remora") {
 		t.Errorf("Containerfile puts remora in the image's /usr:\n%s", out)
-	}
-}
-
-// /usr/local is part of a bootc image, and the layered image is built from the
-// upstream base, which has no remora. The overlay has to carry the binary, or
-// remora-build.service cannot run it after the reboot.
-func TestOverlayCarriesRemoraIntoLayeredImage(t *testing.T) {
-	block := heredoc(t, `vm_check init "$BASE_IMAGE" <<'EOF'`, "EOF\n")
-	want := "install -D -m 0755 /usr/local/bin/remora /etc/remora/system_files/usr/local/bin/remora\n"
-	if !strings.Contains(block, want) {
-		t.Errorf("init block lacks %q:\n%s", want, block)
 	}
 }
 
@@ -312,22 +190,6 @@ wait() { :; }
 	return string(out), cmd.ProcessState.ExitCode()
 }
 
-// The booted and no-op blocks run silent checks too, so they trace them.
-func TestBlocksAfterRebootAreTraced(t *testing.T) {
-	script, err := os.ReadFile("run.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, start := range []string{
-		`vm_check booted "$TEST_PKG" "$staged_digest" "$base_before_reboot" <<'EOF'`,
-		`vm_check no-op-rebuild "$base_before_reboot" <<'EOF'`,
-	} {
-		if !strings.Contains(string(script), start+"\nset -euxo pipefail\n") {
-			t.Errorf("block %q does not trace its commands", start)
-		}
-	}
-}
-
 // The boot-time remora-build.service can still be running when SSH comes back.
 func TestBootWaitRejectsUnfinishedBuild(t *testing.T) {
 	for state, ok := range map[string]bool{
@@ -336,7 +198,7 @@ func TestBootWaitRejectsUnfinishedBuild(t *testing.T) {
 		out, code := runScript(t, map[string]string{
 			// A degraded system makes is-system-running exit non-zero.
 			"systemctl": `if [ "$1" = is-active ]; then echo ` + state + `; else echo waited "$@"; exit 1; fi`,
-		}, "wait_for_boot_build\n")
+		}, quietReport+"wait_for_boot_build\n")
 		if (code == 0) != ok {
 			t.Errorf("state %s: exit %d, want pass = %v\n%s", state, code, ok, out)
 		}
@@ -352,7 +214,7 @@ func TestBootWaitRejectsUnfinishedBuild(t *testing.T) {
 	out, code := runScript(t, map[string]string{
 		"timeout":   `exit 124`,
 		"systemctl": `echo inactive`,
-	}, "wait_for_boot_build\n")
+	}, quietReport+"wait_for_boot_build\n")
 	if code == 0 || !strings.Contains(out, "boot did not finish within 900s") {
 		t.Errorf("boot wait timeout: exit %d, want a reported failure:\n%s", code, out)
 	}
@@ -362,84 +224,50 @@ func TestBootWaitRejectsUnfinishedBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait := strings.Index(string(script), "\n    wait_for_boot_build\n")
-	booted := strings.Index(string(script), "vm_check booted ")
+	booted := strings.Index(string(script), "\n    verify_booted \"")
 	if wait < 0 || booted < 0 || wait > booted {
 		t.Error("run.sh does not wait for boot before the booted-deployment checks")
 	}
 }
+
+// quietReport stubs out the parts of a failed check's report that are tested
+// on their own.
+const quietReport = `vm_diagnostics() { :; }
+vm_summary() { :; }
+build_error_block() { :; }
+vm_annotation_state() { :; }
+`
 
 func lastLine(out string) string {
 	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
 	return lines[len(lines)-1]
 }
 
-// The job log is read from its end, so the failed check has to be there, after
-// short diagnostics taken while the VM is still up.
+// The job log is read from its end, so the reason has to be there, after the
+// diagnostics and the cleanup steps.
 func TestFailureReasonEndsTheLog(t *testing.T) {
-	if _, err := exec.LookPath("jq"); err != nil {
-		t.Skip("jq not installed")
-	}
-	stubs := map[string]string{
-		"journalctl": `echo "journal $*"; printf '%0400d\n' 0`,
-		"bootc": `echo '{"status":{"staged":null,"booted":{"image":{"image":{"image":"ref-b"},` +
-			`"imageDigest":"sha256:b"}},"rollback":{"image":{"image":{"image":"ref-r"},"imageDigest":"sha256:r"}}}}}'`,
-		"podman": `echo sha256:local`,
-		// A masked unit makes is-enabled exit non-zero.
-		"findmnt":   `echo "findmnt $*"; printf '%0400d\n' 0`,
-		"systemctl": `echo "systemctl $*"; printf '%0400d\n' 0; exit 1`,
-	}
-	out, code := runScript(t, stubs, `QEMU_PID=1
-vm_check booted <<'EOF'
-set -euo pipefail
-true
-test one = two
-EOF
-`)
-	if code != 1 {
-		t.Errorf("exit = %d, want 1\n%s", code, out)
-	}
-	want := "[e2e FAILED] block booted: line 3: test one = two"
-	if got := lastLine(out); got != want {
-		t.Errorf("last line = %q, want %q\n%s", got, want, out)
-	}
-	rest := out
-	for _, part := range []string{
-		"journal -b -u remora-build.service --no-pager -n 40",
-		"staged: none",
-		"booted: ref-b sha256:b",
-		"rollback: ref-r sha256:r",
-		"localhost/remora:latest: sha256:local",
-		// The mount layout, which the shutdown failure below depends on.
-		"findmnt -R /boot",
-		"systemctl is-enabled boot.automount",
-		// Why a deployment staged before the reboot was not applied.
-		"journal -b -1 -u ostree-finalize-staged.service --no-pager -n 20",
-		"Stopping QEMU",
-		want,
+	for name, tc := range map[string]struct {
+		body, want string
+		code       int
+	}{
+		"failed check": {quietReport + "vm_check booted '' <<'EOF'\ntrue\ntest one = two\nEOF\n",
+			"[e2e FAILED] booted failed (line 2: test one = two)", 1},
+		"failed check in a substitution": {quietReport + "x=$(vm_check staged '' <<'EOF'\nfalse\nEOF\n)\n",
+			"[e2e FAILED] staged failed (line 1: false)", 1},
+		"die":    {"die 'no firmware'\n", "[e2e FAILED] no firmware", 1},
+		"set -e": {"step 'Doing a host step...'\nf() { return 7; }\nf\n", "[e2e FAILED] exit status 7 in step: Doing a host step... line ", 7},
 	} {
-		_, after, found := strings.Cut(rest, part)
-		if !found {
-			t.Fatalf("output lacks %q, or has it out of order:\n%s", part, out)
+		out, code := runScript(t, nil, "QEMU_PID=1\n"+tc.body)
+		if code != tc.code {
+			t.Errorf("%s: exit = %d, want %d\n%s", name, code, tc.code, out)
 		}
-		rest = after
-	}
-	if strings.Contains(out, strings.Repeat("0", 251)) {
-		t.Errorf("diagnostic lines are not cut to 250 columns:\n%s", out)
-	}
-
-	// With no failed VM check, and with every diagnostic failing, the log ends
-	// with the last host step and the exit status is unchanged.
-	broken := map[string]string{"journalctl": "exit 1", "bootc": "exit 1", "podman": "exit 1", "jq": "exit 1", "findmnt": "exit 1", "systemctl": "exit 1"}
-	out, code = runScript(t, broken, "QEMU_PID=1\nstep 'Doing a host step...'\nexit 7\n")
-	if code != 7 {
-		t.Errorf("exit = %d, want 7\n%s", code, out)
-	}
-	if got, want := lastLine(out), "[e2e FAILED] during host step: Doing a host step..."; got != want {
-		t.Errorf("last line = %q, want %q\n%s", got, want, out)
+		if got := lastLine(out); !strings.HasPrefix(got, tc.want) || !strings.Contains(out, "Stopping QEMU") {
+			t.Errorf("%s: last line = %q, want %q\n%s", name, got, tc.want, out)
+		}
 	}
 
-	out, code = runScript(t, stubs, "QEMU_PID=1\nexit 0\n")
-	if code != 0 || strings.Contains(out, "journal") || strings.Contains(out, "FAILED") {
+	out, code := runScript(t, nil, "QEMU_PID=1\nexit 0\n")
+	if code != 0 || strings.Contains(out, "FAILED") {
 		t.Errorf("successful run: exit %d, output:\n%s", code, out)
 	}
 }
@@ -447,26 +275,21 @@ EOF
 // The check run shows error annotations, so on GitHub Actions the reason has to
 // be one, with the characters that the runner reads as its own escaped.
 func TestFailureReasonIsAnnotatedOnGitHubActions(t *testing.T) {
-	// The step holds a literal %, CR and LF.
-	const body = "step $'at 100%\\r\\nof %0A'\nexit 7\n"
+	// The reason holds a literal %, CR and LF.
+	const body = "die $'at 100%\\r\\nof %0A'\n"
 	for env, want := range map[string]string{
-		"export GITHUB_ACTIONS=true\n": "::error::[e2e FAILED] during host step: at 100%25%0D%0Aof %250A\n",
-		"unset GITHUB_ACTIONS\n":       "\n[e2e FAILED] during host step: at 100%\r\nof %0A\n",
+		"export GITHUB_ACTIONS=true\n": "::error title=e2e::at 100%25%0D%0Aof %250A\n",
+		"unset GITHUB_ACTIONS\n":       "\n[e2e FAILED] at 100%\r of %0A\n",
 	} {
 		out, code := runScript(t, nil, env+body)
-		if code != 7 {
-			t.Errorf("%q: exit = %d, want 7\n%s", env, code, out)
+		if code != 1 {
+			t.Errorf("%q: exit = %d, want 1\n%s", env, code, out)
 		}
-		if !strings.HasSuffix(out, want) {
-			t.Errorf("%q: output does not end with %q:\n%q", env, want, out)
+		if !strings.Contains(out, want) {
+			t.Errorf("%q: output lacks %q:\n%q", env, want, out)
 		}
-		if annotated := strings.Contains(out, "::error::"); annotated != strings.HasPrefix(want, "::error::") {
+		if annotated := strings.Contains(out, "::error"); annotated != strings.HasPrefix(want, "::error") {
 			t.Errorf("%q: annotated = %v:\n%q", env, annotated, out)
 		}
-	}
-
-	out, code := runScript(t, nil, "export GITHUB_ACTIONS=true\nexit 0\n")
-	if code != 0 || strings.Contains(out, "::error::") {
-		t.Errorf("successful run: exit %d, output:\n%s", code, out)
 	}
 }

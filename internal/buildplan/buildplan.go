@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -183,12 +184,27 @@ type ApplyDecision struct {
 	ClearHold  bool
 }
 
+// localDigests returns the digests that name the local image tag, whose
+// .Digest is digest. digest comes first, and is all there is when podman's list
+// cannot be read.
+func localDigests(tag, digest string) []string {
+	all, err := registry.LocalDigests(tag)
+	if err != nil {
+		slog.Debug("could not list local image digests",
+			"phase", "registry.local",
+			"tag", tag,
+			"err", err,
+		)
+	}
+	return append([]string{digest}, all...)
+}
+
 // ApplyPlan decides what `remora apply` switches to. ref is the locally built
 // image pinned to its digest (tag@sha256:...), never a bare tag: bootc must
 // see a distinct target when new content lands under an unchanged tag.
 //
-// It skips switching when that digest is already the staged or booted
-// deployment (Noop), or when an active rollback hold or queued bootc rollback
+// It skips switching when the staged or booted deployment has any digest of the
+// local image (Noop, and ref then carries that digest), or when an active rollback hold or queued bootc rollback
 // rejects the build (Held). Unreadable or malformed hold state fails closed.
 func ApplyPlan(dir string, m *manifest.Manifest) (ApplyDecision, error) {
 	start := time.Now()
@@ -203,7 +219,7 @@ func ApplyPlan(dir string, m *manifest.Manifest) (ApplyDecision, error) {
 		logPhaseError("apply.plan", "image_missing", start, err, "tag", tag)
 		return ApplyDecision{}, err
 	}
-	ref := tag + "@" + digest
+	digests := localDigests(tag, digest)
 
 	hold, err := manifest.LoadHold(dir)
 	if err != nil {
@@ -216,6 +232,11 @@ func ApplyPlan(dir string, m *manifest.Manifest) (ApplyDecision, error) {
 		logPhaseError("apply.plan", "bootc_error", start, err, "tag", tag)
 		return ApplyDecision{}, fmt.Errorf("inspecting bootc deployment: %w", err)
 	}
+	current := status.StagedOrBootedDigest()
+	if current != "" && slices.Contains(digests, current) {
+		digest = current
+	}
+	ref := tag + "@" + digest
 	if status.RollbackQueued {
 		return ApplyDecision{
 			Ref:        ref,
@@ -231,7 +252,11 @@ func ApplyPlan(dir string, m *manifest.Manifest) (ApplyDecision, error) {
 		if err != nil {
 			return ApplyDecision{}, fmt.Errorf("hashing build inputs: %w", err)
 		}
-		if matched, reason := hold.Matches(digest, currentBase, currentInputs); matched {
+		candidate := digest
+		if slices.Contains(digests, hold.DerivedDigest) {
+			candidate = hold.DerivedDigest
+		}
+		if matched, reason := hold.Matches(candidate, currentBase, currentInputs); matched {
 			return ApplyDecision{
 				Ref:        ref,
 				Held:       true,
@@ -240,7 +265,6 @@ func ApplyPlan(dir string, m *manifest.Manifest) (ApplyDecision, error) {
 		}
 	}
 
-	current := status.StagedOrBootedDigest()
 	noop := current != "" && current == digest
 	clearHold := false
 	if hold != nil {
@@ -290,7 +314,7 @@ func Rollback(dir string, m *manifest.Manifest) (RollbackResult, error) {
 	}
 	localDigest, _ := registry.LocalDigest(m.ImageTag())
 
-	rejectedDigest, runBootcRollback, err := planRollbackTarget(status, localDigest)
+	rejectedDigest, runBootcRollback, err := planRollbackTarget(status, localDigests(m.ImageTag(), localDigest)...)
 	if err != nil {
 		return RollbackResult{}, err
 	}
@@ -336,25 +360,31 @@ func Rollback(dir string, m *manifest.Manifest) (RollbackResult, error) {
 	}, nil
 }
 
-func planRollbackTarget(status bootc.Status, localDigest string) (rejectedDigest string, runBootcRollback bool, err error) {
+// planRollbackTarget picks the digest to reject. local holds the digests of the
+// local build, its primary one first; a deployment with any of them is that
+// build.
+func planRollbackTarget(status bootc.Status, local ...string) (rejectedDigest string, runBootcRollback bool, err error) {
+	isLocal := func(d *bootc.Deployment) bool {
+		return d != nil && d.ImageDigest != "" && slices.Contains(local, d.ImageDigest)
+	}
+	hasLocal := len(local) > 0 && local[0] != ""
 	switch {
 	case status.RollbackQueued:
 		if status.Booted != nil && status.Booted.ImageDigest != "" {
 			return status.Booted.ImageDigest, false, nil
 		}
-		if localDigest != "" {
-			return localDigest, false, nil
+		if hasLocal {
+			return local[0], false, nil
 		}
 		return "", false, fmt.Errorf("bootc rollback is queued, but no rejected image digest could be determined")
 	case status.Staged == nil && status.Booted != nil && status.Rollback != nil &&
-		localDigest != "" && status.Booted.ImageDigest != localDigest && status.Rollback.ImageDigest == localDigest:
+		!isLocal(status.Booted) && isLocal(status.Rollback):
 		// Already rolled back and rebooted onto the good deployment; the
 		// rejected local build now sits in bootc's rollback slot.
 		return status.Rollback.ImageDigest, false, nil
 	case status.Rollback == nil:
 		return "", false, fmt.Errorf("no rollback deployment available in bootc status")
-	case status.Staged != nil && localDigest != "" && status.Staged.ImageDigest == localDigest &&
-		(status.Booted == nil || status.Booted.ImageDigest != localDigest):
+	case isLocal(status.Staged) && !isLocal(status.Booted):
 		return status.Staged.ImageDigest, true, nil
 	case status.Booted != nil && status.Booted.ImageDigest != "":
 		return status.Booted.ImageDigest, true, nil

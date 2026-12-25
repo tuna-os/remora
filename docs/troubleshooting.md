@@ -371,6 +371,10 @@ the package layer, fixing a build script reuses the cached package layer.
 - Run `sudo remora generate` after editing `/etc/remora/remora.yaml` to
   validate the manifest immediately without starting a build.
 
+### `Remounting /boot read-write: Invalid argument`
+
+See [Staged update is lost at shutdown](#8-staged-update-is-lost-at-shutdown).
+
 ---
 
 ## 6. When to use `--no-build`
@@ -528,3 +532,9 @@ sudo remora apply
 sudo systemctl reboot
 ```
 
+The mask lives in `/etc`, so later deployments keep it. Once the booted image
+has the fixed ostree, remove it:
+
+```bash
+sudo systemctl unmask boot.automount
+```
