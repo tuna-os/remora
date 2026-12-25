@@ -160,3 +160,50 @@ func TestDeploymentChecksExpectDigestPinnedRef(t *testing.T) {
 		}
 	}
 }
+
+// The booted and no-op blocks run silent checks too. A failure there must name
+// the check, and show the VM's state while the VM is still up to ask.
+func TestFailureAfterRebootIsReported(t *testing.T) {
+	data, err := os.ReadFile("run.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	for _, start := range []string{
+		`vm_ssh bash -s -- "$TEST_PKG" "$staged_digest" <<'EOF'`,
+		"step \"Verifying no-op rebuild invariant on booted host...\"\n    vm_ssh bash <<'EOF'",
+	} {
+		if !strings.Contains(script, start+"\nset -euxo pipefail\n") {
+			t.Errorf("block %q does not trace its commands", start)
+		}
+	}
+
+	_, rest, found := strings.Cut(script, "\ncleanup() {\n")
+	body, _, closed := strings.Cut(rest, "\n}\n")
+	if !found || !closed {
+		t.Fatal("run.sh: cleanup not found")
+	}
+	for _, exit := range []string{"0", "1"} {
+		cmd := exec.Command("bash", "-s")
+		cmd.Stdin = strings.NewReader(`set -euo pipefail
+TAIL_PID= BOOT_MNT= MNT_DIR= LOOP_DEV= KEEP_WORK_DIR=1 QEMU_PID=1
+step() { :; }
+kill() { :; }
+wait() { :; }
+vm_ssh() { echo "vm ran: $*"; }
+cleanup() {
+` + body + `
+}
+trap cleanup EXIT
+exit ` + exit + "\n")
+		out, _ := cmd.CombinedOutput()
+		for _, want := range []string{"bootc status --json", "journalctl -b -u remora-build.service"} {
+			if got := strings.Contains(string(out), want); got != (exit == "1") {
+				t.Errorf("exit %s: output mentions %q = %v\n%s", exit, want, got, out)
+			}
+		}
+		if code := cmd.ProcessState.ExitCode(); (code == 0) != (exit == "0") {
+			t.Errorf("exit %s: script exited %d", exit, code)
+		}
+	}
+}

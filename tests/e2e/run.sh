@@ -42,6 +42,11 @@ die() {
 }
 
 cleanup() {
+    # $? is the status the script is exiting with. The checks run in the VM are
+    # silent, so on failure show its state before it is stopped.
+    if [ "$?" -ne 0 ] && [ -n "$QEMU_PID" ]; then
+        vm_ssh "bootc status --json; journalctl -b -u remora-build.service --no-pager" >&2 || true
+    fi
     if [ -n "$TAIL_PID" ]; then
         kill "$TAIL_PID" 2>/dev/null || true
     fi
@@ -372,7 +377,7 @@ EOF
 
     step "Verifying booted layered deployment, package, overlay, and build script..."
     vm_ssh bash -s -- "$TEST_PKG" "$staged_digest" <<'EOF'
-set -euo pipefail
+set -euxo pipefail
 pkg="$1"
 expected_digest="$2"
 
@@ -393,7 +398,7 @@ EOF
 
     step "Verifying no-op rebuild invariant on booted host..."
     vm_ssh bash <<'EOF'
-set -euo pipefail
+set -euxo pipefail
 base_before=$(cat /etc/remora/base)
 digest_before=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
 
