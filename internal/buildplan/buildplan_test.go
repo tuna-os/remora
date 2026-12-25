@@ -974,6 +974,30 @@ func TestRollbackRecordsHoldAndRestoresOnBootcFailure(t *testing.T) {
 	}
 }
 
+// A hold that cannot be removed after a failed bootc rollback stays active, so
+// the operator has to hear about both failures.
+func TestRollbackReportsHoldRestoreFailure(t *testing.T) {
+	dir := t.TempDir()
+	m := &manifest.Manifest{Base: "quay.io/fedora/fedora-bootc"}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	putOnPath(t, "podman", "#!/bin/sh\necho sha256:badderived\n")
+	// `bootc rollback` swaps the new hold for a symlink, which ClearHold refuses
+	// to remove (this also works as root, unlike permission bits).
+	putOnPath(t, "bootc", "#!/bin/sh\nif [ \"$1\" = \"status\" ]; then\n  echo '{\"status\":{\"booted\":{\"image\":{\"image\":{\"image\":\"localhost/remora:latest\"},\"imageDigest\":\"sha256:badderived\"}},\"rollback\":{\"image\":{\"image\":{\"image\":\"localhost/remora:latest\"},\"imageDigest\":\"sha256:good\"}}}}'\n  exit 0\nfi\nln -sf /dev/null '"+manifest.HoldPath(dir)+"'\nexit 1\n")
+
+	_, err := Rollback(dir, m)
+	if err == nil {
+		t.Fatal("Rollback succeeded when bootc rollback failed")
+	}
+	for _, want := range []string{"bootc rollback", "restoring rollback hold", "is not a regular file"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+}
+
 // Exercises the end-to-end state-machine lifecycle:
 // rollback -> scheduled rebuild -> restart (fresh manifest/hold reload) ->
 // rebase --previous -> scheduled upgrade blocked on bad base -> new upstream base clears hold.
