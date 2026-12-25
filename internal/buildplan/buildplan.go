@@ -8,6 +8,7 @@
 package buildplan
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -348,7 +349,10 @@ func Rollback(dir string, m *manifest.Manifest) (RollbackResult, error) {
 
 	if runBootcRollback {
 		if err := bootc.BootcRollback(); err != nil {
-			restoreHold(dir, existing != nil, prevBytes)
+			err = fmt.Errorf("bootc rollback: %w", err)
+			if restoreErr := restoreHold(dir, existing != nil, prevBytes); restoreErr != nil {
+				err = errors.Join(err, fmt.Errorf("restoring rollback hold (check %s): %w", manifest.HoldPath(dir), restoreErr))
+			}
 			return RollbackResult{}, err
 		}
 	}
@@ -393,12 +397,12 @@ func planRollbackTarget(status bootc.Status, local ...string) (rejectedDigest st
 	}
 }
 
-func restoreHold(dir string, hadPrevious bool, prevBytes []byte) {
+func restoreHold(dir string, hadPrevious bool, prevBytes []byte) error {
 	if hadPrevious {
-		_ = manifest.WriteHoldBytes(dir, prevBytes)
-		return
+		return manifest.WriteHoldBytes(dir, prevBytes)
 	}
-	_, _ = manifest.ClearHold(dir)
+	_, err := manifest.ClearHold(dir)
+	return err
 }
 
 // ResolvePM selects the package manager belonging to the selected base image.
