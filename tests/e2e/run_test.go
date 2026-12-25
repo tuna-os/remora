@@ -141,3 +141,23 @@ func TestDefaultBaseImage(t *testing.T) {
 		}
 	}
 }
+
+// An expired boot.automount on top of /boot makes staged finalization fail with
+// "Remounting /boot read-write: Invalid argument" (#297).
+func TestBaseImageMasksBootAutomount(t *testing.T) {
+	const harness = `
+source <(sed '/^main "\$@"$/d' run.sh)
+sudo() { :; }
+prepare_base_image
+cat "$WORK_DIR/Containerfile.e2e-base"
+`
+	cmd := exec.Command("bash", "-c", harness)
+	cmd.Env = append(os.Environ(), "WORK_DIR="+t.TempDir(), "KEEP_WORK_DIR=1")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`systemctl mask [^&;]*\bboot\.automount\b`).Match(out) {
+		t.Errorf("e2e base image does not mask boot.automount:\n%s", out)
+	}
+}

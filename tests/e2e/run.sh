@@ -14,8 +14,9 @@
 set -euo pipefail
 
 # Pinned to 44: on latest (45.20261224.0), staged finalization failed with
-# "Remounting /boot read-write: Invalid argument" (#297). Go back to latest once
-# that is fixed.
+# "Remounting /boot read-write: Invalid argument" (#297). 44.20261224.0 fails the
+# same way, see the boot.automount mask below. Go back to latest once #297 is
+# fixed.
 BASE_IMAGE="${BASE_IMAGE:-quay.io/fedora/fedora-bootc:44}"
 TEST_PKG="${TEST_PKG:-htop}"
 DISK_SIZE="${DISK_SIZE:-24G}"
@@ -127,13 +128,16 @@ prepare_base_image() {
 
     step "Building SSH-enabled base image ($INSTALL_IMAGE)..."
     local cf="$WORK_DIR/Containerfile.e2e-base"
+    # boot.automount is masked to work around an ostree bug (#297): once it
+    # expires on top of /boot, staged finalization cannot remount /boot.
+    # https://github.com/ostreedev/ostree/commit/84188e3
     cat > "$cf" <<EOF
 FROM $BASE_IMAGE
 COPY remora /usr/bin/remora
 RUN chmod 0755 /usr/bin/remora && systemctl enable sshd && \\
     mkdir -p /etc/ssh/sshd_config.d && \\
     printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/90-e2e.conf && \\
-    systemctl mask bootc-fetch-apply-updates.timer
+    systemctl mask bootc-fetch-apply-updates.timer boot.automount
 EOF
     sudo podman build --quiet -t "$INSTALL_IMAGE" -f "$cf" "$WORK_DIR"
 }
@@ -392,7 +396,7 @@ grep -q 'localhost/remora:latest' <<<"$status_out"
 EOF
     then
         # -b -1 is the boot that had to finalize the staged deployment.
-        vm_ssh "bootc status --json; journalctl -b -1 -u ostree-finalize-staged.service --no-pager; journalctl -b -u remora-build.service --no-pager | tail -n 100" >&2 || true
+        vm_ssh "bootc status --json; journalctl -b -1 -u ostree-finalize-staged.service -u boot.automount -u boot.mount --no-pager; journalctl -b -u remora-build.service --no-pager | tail -n 100" >&2 || true
         die "booted deployment verification failed"
     fi
 

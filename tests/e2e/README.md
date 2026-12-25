@@ -3,7 +3,7 @@
 `tests/e2e/run.sh` exercises `remora` inside a real booted `bootc` virtual machine (`QEMU` + `OVMF`), verifying the full layering and `bootc switch` lifecycle:
 
 1. Builds a static `remora` binary (`CGO_ENABLED=0`).
-2. Installs `quay.io/fedora/fedora-bootc:44` (with `sshd` enabled) onto a raw disk image via `bootc install to-disk`. The default is pinned to 44 because staged finalization fails on 45 ([#297](https://github.com/tuna-os/remora/issues/297)).
+2. Installs `quay.io/fedora/fedora-bootc:44` (with `sshd` enabled) onto a raw disk image via `bootc install to-disk`. The default is pinned to 44 because staged finalization failed on 45 ([#297](https://github.com/tuna-os/remora/issues/297)). The test image also masks `boot.automount`, to work around an [ostree bug](https://github.com/ostreedev/ostree/commit/84188e3) that causes that failure.
 3. Boots the disk in QEMU, where `remora` is already at `/usr/bin/remora` (the e2e base image `COPY`s it in at build time), and runs `remora init`.
 4. Adds a `system_files/` overlay and a `build_files/*.sh` script, then runs `remora install htop` (which builds the layered image with `podman build --timestamp 0` and stages it via `bootc switch`).
 5. Reboots the VM (asserting a new kernel `boot_id`) and verifies:
