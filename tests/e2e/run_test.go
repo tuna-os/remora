@@ -104,3 +104,59 @@ func TestStagedVerificationReportsFailedCheck(t *testing.T) {
 		}
 	}
 }
+
+// remora switches to tag@digest, never a bare tag, and bootc status reports the
+// reference as it was given. Both verification blocks must accept that, and
+// reject a reference that does not carry the deployment's own digest.
+func TestDeploymentChecksExpectDigestPinnedRef(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed")
+	}
+	script, err := os.ReadFile("run.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := func(start, end string) string {
+		_, rest, found := strings.Cut(string(script), start+"\n")
+		body, _, closed := strings.Cut(rest, "\n"+end)
+		if !found || !closed {
+			t.Fatalf("run.sh: block %q not found", start)
+		}
+		return body
+	}
+	blocks := map[string]string{
+		"staged": block(`staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'`, "EOF\n"),
+		// Stop before the checks that need the booted VM itself.
+		"booted": block(`vm_ssh bash -s -- "$TEST_PKG" "$staged_digest" <<'EOF'`, "rpm -q"),
+	}
+	refs := map[string]bool{
+		"localhost/remora:latest@sha256:built": true,
+		"localhost/remora:latest":              false,
+		"localhost/remora:latest@sha256:other": false,
+	}
+
+	for state, body := range blocks {
+		for ref, ok := range refs {
+			status := `{"status":{"staged":null,"` + state + `":{"image":{"image":{"image":"` + ref +
+				`","transport":"containers-storage"},"imageDigest":"sha256:built"}}}}`
+			bin := t.TempDir()
+			for name, stub := range map[string]string{
+				"remora": `if [ "$1" = list ]; then echo htop; else echo localhost/remora:latest; fi`,
+				"podman": `echo sha256:built`,
+				"bootc":  `echo '` + status + `'`,
+			} {
+				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+stub+"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			cmd := exec.Command("bash", "-s", "--", "htop", "sha256:built")
+			cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			cmd.Stdin = strings.NewReader("set -euo pipefail\n" + body)
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != ok {
+				t.Errorf("%s ref %q: err = %v, want pass = %v\n%s", state, ref, err, ok, out)
+			}
+		}
+	}
+}
