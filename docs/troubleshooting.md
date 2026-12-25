@@ -373,25 +373,7 @@ the package layer, fixing a build script reuses the cached package layer.
 
 ### `Remounting /boot read-write: Invalid argument`
 
-- **Symptom:** A deployment is staged, but after a reboot the host is still on
-  the old one. `journalctl -b -1 -u ostree-finalize-staged.service` shows this
-  error.
-- **Cause:** An upstream ostree bug
-  ([bootc#2402](https://github.com/bootc-dev/bootc/issues/2402)), not something
-  in the image `remora` builds. It affects hosts with no separate `/boot`
-  partition, where systemd puts an automount for the EFI partition on top of
-  `/boot`. ostree 2026.7 has the fix.
-- **Fix:** While the **booted** deployment has an ostree older than 2026.7
-  (`rpm -q ostree`), mask the automount, but only if `/boot` is not a separate
-  partition:
-  ```bash
-  sudo systemctl mask --now boot.automount
-  sudo systemctl start boot.mount
-  sudo mount -o remount,rw /boot
-  sudo remora apply
-  ```
-  Then reboot. The mask lives in `/etc`, so later deployments keep it. Once you
-  have the fixed ostree, remove it with `sudo systemctl unmask boot.automount`.
+See [Staged update is lost at shutdown](#8-staged-update-is-lost-at-shutdown).
 
 ---
 
@@ -550,3 +532,9 @@ sudo remora apply
 sudo systemctl reboot
 ```
 
+The mask lives in `/etc`, so later deployments keep it. Once the booted image
+has the fixed ostree, remove it:
+
+```bash
+sudo systemctl unmask boot.automount
+```
