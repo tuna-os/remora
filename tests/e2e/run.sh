@@ -278,6 +278,94 @@ wait_for_ssh() {
     die "timed out waiting for $label after ${SSH_TIMEOUT_SEC}s"
 }
 
+# Prints the VM's state after a failed check. Only the log tail is reported back,
+# so every part is capped. No set -e: each command may fail on its own.
+vm_diagnostics() {
+    vm_ssh bash -s -- "$@" <<'EOF'
+export SYSTEMD_COLORS=0
+{
+    echo '--- rpm -q ostree bootc'
+    rpm -q ostree bootc | head -n 2
+    echo '--- remora list'
+    remora list | head -n 5
+    echo '--- remora status'
+    remora status | head -n 10
+    echo '--- bootc status: staged and booted'
+    bootc status --json | jq -c '.status | {staged}, {booted}'
+    echo '--- localhost/remora:latest digest'
+    podman inspect --format '{{.Digest}}' localhost/remora:latest | head -n 2
+    echo '--- findmnt /boot'
+    findmnt /boot | head -n 4
+    echo '--- systemctl status boot.mount boot.automount ostree-finalize-staged.service'
+    systemctl status --no-pager -n 5 boot.mount boot.automount ostree-finalize-staged.service | head -n 30
+    echo '--- journalctl: remora-build.service'
+    journalctl --no-pager -n 40 -u remora-build.service | tail -n 41
+    if [ "${1:-}" = previous-boot ]; then
+        echo '--- journalctl: ostree-finalize-staged.service, previous boot'
+        journalctl --no-pager -n 20 -b -1 -u ostree-finalize-staged.service | tail -n 21
+    fi
+} </dev/null 2>&1
+EOF
+}
+
+# Reports a failed check: the failed command, the VM's state, the command again.
+check_failed() {
+    local label="$1"
+    shift
+    tail -n 20 "$WORK_DIR/check.err" >&2
+    vm_diagnostics "$@" >&2 || echo "could not collect VM diagnostics" >&2
+    echo "--- $label: failed command" >&2
+    tail -n 8 "$WORK_DIR/check.err" >&2
+    die "$label failed"
+}
+
+# Prints the staged image digest on stdout; diagnostics go to stderr.
+verify_staged() {
+    vm_ssh bash -s -- "$1" 2>"$WORK_DIR/check.err" <<'EOF' || check_failed "staged deployment verification"
+set -Eeuo pipefail
+trap 'echo "check failed: line $LINENO: $BASH_COMMAND" >&2' ERR
+pkg="$1"
+# Capture first: under pipefail, grep -q exiting early can kill remora with SIGPIPE.
+list_out=$(remora list)
+grep -qx "$pkg" <<<"$list_out"
+status_out=$(remora status)
+grep -q 'localhost/remora:latest' <<<"$status_out"
+bootc status --json | jq -e '
+    .status.staged != null and
+    .status.staged.image.image.image == "localhost/remora:latest" and
+    .status.staged.image.image.transport == "containers-storage"
+' >/dev/null
+local_digest=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
+staged_digest=$(bootc status --json | jq -r '.status.staged.image.imageDigest')
+test -n "$local_digest"
+test "$local_digest" = "$staged_digest"
+printf '%s' "$staged_digest"
+EOF
+}
+
+verify_booted() {
+    vm_ssh bash -s -- "$1" "$2" 2>"$WORK_DIR/check.err" <<'EOF' || check_failed "booted deployment verification" previous-boot
+set -Eeuo pipefail
+trap 'echo "check failed: line $LINENO: $BASH_COMMAND" >&2' ERR
+pkg="$1"
+expected_digest="$2"
+
+bootc status --json | jq -e --arg d "$expected_digest" '
+    .status.booted.image.image.image == "localhost/remora:latest" and
+    .status.booted.image.image.transport == "containers-storage" and
+    .status.booted.image.imageDigest == $d and
+    .status.staged == null
+' >/dev/null
+
+rpm -q "$pkg"
+command -v "$pkg" >/dev/null
+test "$(cat /etc/remora-e2e-marker)" = "remora-e2e-overlay-ok"
+test "$(cat /usr/share/remora-e2e-buildfile)" = "remora-e2e-buildfile-ok"
+status_out=$(remora status)
+grep -q 'localhost/remora:latest' <<<"$status_out"
+EOF
+}
+
 run_vm_tests() {
     local boot_id_1 boot_id_2
 
@@ -338,26 +426,7 @@ EOF
 
     step "Verifying staged deployment before reboot..."
     local staged_digest
-    staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'
-set -euo pipefail
-pkg="$1"
-# Capture first: under pipefail, grep -q exiting early can kill remora with SIGPIPE.
-list_out=$(remora list)
-grep -qx "$pkg" <<<"$list_out"
-status_out=$(remora status)
-grep -q 'localhost/remora:latest' <<<"$status_out"
-bootc status --json | jq -e '
-    .status.staged != null and
-    .status.staged.image.image.image == "localhost/remora:latest" and
-    .status.staged.image.image.transport == "containers-storage"
-' >/dev/null
-local_digest=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
-staged_digest=$(bootc status --json | jq -r '.status.staged.image.imageDigest')
-test -n "$local_digest"
-test "$local_digest" = "$staged_digest"
-printf '%s' "$staged_digest"
-EOF
-    )
+    staged_digest=$(verify_staged "$TEST_PKG")
     step "Staged deployment digest: $staged_digest"
 
     step "Rebooting VM into layered remora image..."
@@ -368,25 +437,7 @@ EOF
     [ "$boot_id_1" != "$boot_id_2" ] || die "boot_id did not change across reboot"
 
     step "Verifying booted layered deployment, package, overlay, and build script..."
-    vm_ssh bash -s -- "$TEST_PKG" "$staged_digest" <<'EOF'
-set -euo pipefail
-pkg="$1"
-expected_digest="$2"
-
-bootc status --json | jq -e --arg d "$expected_digest" '
-    .status.booted.image.image.image == "localhost/remora:latest" and
-    .status.booted.image.image.transport == "containers-storage" and
-    .status.booted.image.imageDigest == $d and
-    .status.staged == null
-' >/dev/null
-
-rpm -q "$pkg"
-command -v "$pkg" >/dev/null
-test "$(cat /etc/remora-e2e-marker)" = "remora-e2e-overlay-ok"
-test "$(cat /usr/share/remora-e2e-buildfile)" = "remora-e2e-buildfile-ok"
-status_out=$(remora status)
-grep -q 'localhost/remora:latest' <<<"$status_out"
-EOF
+    verify_booted "$TEST_PKG" "$staged_digest"
 
     step "Verifying no-op rebuild invariant on booted host..."
     vm_ssh bash <<'EOF'
