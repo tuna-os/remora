@@ -578,8 +578,8 @@ capped() {
         END { if (more) print "(" more " more lines)" }'
 }
 
-# Why an unchanged rebuild may have changed the digest. $1 and $2 are the
-# digests. The caps leave room for every part in the annotation.
+# What an unchanged rebuild changed, after a failed no-op check. $1 and $2 are
+# the manifest digests. The caps leave room for every part in the annotation.
 noop_block() {
     local was="$WORK_DIR/context.recorded" now="$WORK_DIR/context.now"
     vm_ssh cat "$CONTEXT_STATE" </dev/null >"$was" 2>/dev/null
@@ -603,8 +603,8 @@ check_failed() {
     vm_summary >&2 || true
     local build_error noop="" digests
     build_error=$(build_error_block)
-    # shellcheck disable=SC2016 # the failed command as the VM printed it
-    if grep -qF 'test "$digest_before" = "$digest_after"' "$WORK_DIR/check.err"; then
+    # Only the no-op check prints this, once the rebuild has succeeded.
+    if grep -q '^no-op digests: ' "$WORK_DIR/check.err"; then
         digests=$(sed -n 's/^no-op digests: //p' "$WORK_DIR/check.err")
         noop=$(noop_block "${digests% *}" "${digests#* }" | grep -avE "$KEY_MATERIAL") || true
     fi
@@ -689,17 +689,23 @@ verify_noop() {
 context="$1"
 base_before=$(cat "$context/base")
 digest_before=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
+id_before=$(podman image inspect --format '{{.Id}}' localhost/remora:latest)
+booted_digest=$(bootc status --json | jq -r '.status.booted.image.imageDigest')
 
 remora build
 
 base_after=$(cat "$context/base")
 digest_after=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
+id_after=$(podman image inspect --format '{{.Id}}' localhost/remora:latest)
 echo "no-op digests: $digest_before $digest_after" >&2
 if [ "$base_before" = "$base_after" ]; then
-    test "$digest_before" = "$digest_after"
+    # The same image, not the same manifest digest: podman can rewrite only the
+    # manifest, and then records the booted digest next to the new one.
+    test "$id_before" = "$id_after"
+    podman image inspect localhost/remora:latest | jq -e --arg booted "$booted_digest" '.[0] | [.Digest, (.RepoDigests[]? | split("@")[1])] | index($booted) != null' >/dev/null
     bootc status --json | jq -e '.status.staged == null' >/dev/null
 else
-    echo "Upstream base moved mid-run ($base_before -> $base_after); skipping no-op digest equality check"
+    echo "Upstream base moved mid-run ($base_before -> $base_after); skipping the no-op check"
 fi
 EOF
 }

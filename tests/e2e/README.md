@@ -10,12 +10,12 @@
    - `bootc status` reports `localhost/remora:latest` with the expected digest,
    - `htop` is installed and on `PATH`,
    - the `system_files/` overlay and `build_files/` output landed in the booted image.
-6. Runs `remora build` again with unchanged inputs and verifies the local image digest is unchanged and `bootc status` shows no staged deployment (the no-op rebuild invariant). The check is skipped if the upstream base image moved mid-run.
+6. Runs `remora build` again with unchanged inputs and verifies the no-op rebuild invariant: the local image ID is unchanged, the booted digest is still one of the image's digests, and `bootc status` shows no staged deployment. The manifest digest may differ, because podman can rewrite only the manifest of the same image; `remora apply` must not switch then. The check is skipped if the upstream base image moved mid-run.
 7. Exercises `remora enable` and `remora disable` against `remora-build.timer`.
 
 A failed VM step ends the log with the failed command, the staged and booted image, and remora's last decisions. If the image build failed, the log then ends with the build's own output and error, which the GitHub Actions error annotation also carries.
 
-If the no-op rebuild changed the digest, the annotation and the end of the log show both digests, which values of the image manifest and config differ, what changed in `/etc/remora` since the first boot, which build steps of this boot used podman's cache, and which image layers differ.
+If the no-op check fails after the rebuild, the annotation and the end of the log show both manifest digests, which values of the image manifest and config differ, what changed in `/etc/remora` since the first boot, which build steps of this boot used podman's cache, and which image layers differ.
 
 ## Prerequisites
 

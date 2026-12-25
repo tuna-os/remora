@@ -8,13 +8,19 @@ import (
 )
 
 // The digest query answers "old" until the rebuild has run, and the image has
-// one layer that the rebuild changes.
-const noopPodman = `case "$*" in
+// one layer, and so an ID, that the rebuild changes. With SAME_IMAGE only the
+// manifest digest changes. The booted digest is sha256:staged; KEPT_DIGEST is
+// the one the rebuilt image still records. STAGED_AGAIN stages a deployment.
+const noopPodman = `l=aaaa; t=1; d=sha256:old; r=sha256:staged
+if [ -e "$WORK_DIR/rebuilt" ]; then
+    d=sha256:new; t=2; r=${KEPT_DIGEST-sha256:staged}; [ -n "$SAME_IMAGE" ] || l=bbbb
+fi
+case "$*" in
 --version) echo "podman version 5.0.0" ;;
-"image inspect"*) l=aaaa; t=1; [ ! -e "$WORK_DIR/rebuilt" ] || { l=bbbb; t=2; }
-    pad=$(printf '%0300d' 0)
-    echo "[{\"Id\":\"$l\",\"Config\":{\"Labels\":{\"long\":\"$pad-$t\"}},\"History\":[{\"created_by\":\"base\"},{\"created_by\":\"RUN dnf -y install htop\"}],\"RootFS\":{\"Layers\":[\"sha256:base\",\"sha256:$l\"]}}]" ;;
-*) if [ -e "$WORK_DIR/rebuilt" ]; then echo sha256:new; else echo sha256:old; fi ;;
+"image inspect --format {{.Id}}"*) echo "$l" ;;
+"image inspect"*) pad=$(printf '%0300d' 0)
+    echo "[{\"Id\":\"$l\",\"Digest\":\"$d\",\"RepoDigests\":[\"localhost/remora@$d\",\"localhost/remora@$r\"],\"Config\":{\"Labels\":{\"long\":\"$pad-$t\"}},\"History\":[{\"created_by\":\"base\"},{\"created_by\":\"RUN dnf -y install htop\"}],\"RootFS\":{\"Layers\":[\"sha256:base\",\"sha256:$l\"]}}]" ;;
+*) echo "$d" ;;
 esac`
 
 // The manifest names another config after the rebuild.
@@ -58,6 +64,10 @@ func runNoop(t *testing.T, change string, env ...string) (stderr string, err err
 	noisyStubs["skopeo"] = noopSkopeo
 	t.Cleanup(func() { delete(noisyStubs, "skopeo") })
 	noisyStubs["remora"] = `[ "$1" != build ] || : >"$WORK_DIR/rebuilt"; ` + old
+	oldBootc := noisyStubs["bootc"]
+	t.Cleanup(func() { noisyStubs["bootc"] = oldBootc })
+	noisyStubs["bootc"] = `[ -n "$STAGED_AGAIN" ] && [ -e "$WORK_DIR/rebuilt" ] || BOOTED_ONLY=1
+` + oldBootc
 	_, stderr, err = runVerify(t, "", "record_context_state\n"+change+"\nverify_noop", env...)
 	return stderr, err
 }
@@ -69,7 +79,7 @@ func TestFailedNoopCheckReportsContextAndCache(t *testing.T) {
 		t.Fatal("want a failure")
 	}
 	msg := annotation(t, stderr)
-	wantAll(t, msg, `test "$digest_before" = "$digest_after"`,
+	wantAll(t, msg, `test "$id_before" = "$id_after"`,
 		"digest before: sha256:old\ndigest after:  sha256:new\n",
 		"~ system_files/etc/marker", "sha256=", "+ added",
 		"[1/2] 2/3: COPY build_files /build_files: Using cache",
@@ -117,6 +127,31 @@ func TestNoopDiagnosticsFailureKeepsTheReport(t *testing.T) {
 	if err == nil {
 		t.Fatal("want a failure")
 	}
-	wantAll(t, annotation(t, stderr), "no-op rebuild check failed", `test "$digest_before" = "$digest_after"`,
+	wantAll(t, annotation(t, stderr), "no-op rebuild check failed", `test "$id_before" = "$id_after"`,
 		"context: could not compare", "no STEP lines", "layers: could not compare", "image: could not compare")
+}
+
+// A rewritten manifest changes the digest of the same image.
+func TestNoopPassesWhenOnlyTheManifestDigestChanges(t *testing.T) {
+	stderr, err := runNoop(t, "", "SAME_IMAGE=1")
+	if err != nil || strings.Contains(stderr, "::error") {
+		t.Errorf("err = %v, want a pass:\n%s", err, stderr)
+	}
+}
+
+func TestNoopFailures(t *testing.T) {
+	for name, tc := range map[string]struct{ env, failed string }{
+		"image ID changed":   {"SAME_IMAGE=", `test "$id_before" = "$id_after"`},
+		"booted digest gone": {"KEPT_DIGEST=sha256:other", `jq -e --arg booted "$booted_digest"`},
+		"deployment staged":  {"STAGED_AGAIN=1", `jq -e '.status.staged == null'`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stderr, err := runNoop(t, "", "SAME_IMAGE=1", tc.env)
+			if err == nil {
+				t.Fatal("want a failure")
+			}
+			wantAll(t, annotation(t, stderr), tc.failed,
+				"--- no-op rebuild diagnostics", "digest before: sha256:old\ndigest after:  sha256:new\n")
+		})
+	}
 }

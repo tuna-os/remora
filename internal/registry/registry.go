@@ -94,3 +94,21 @@ func LocalDigest(ref string) (string, error) {
 	)
 	return digest, nil
 }
+
+// LocalDigests returns every digest podman records for a local image ref: its
+// .Digest first, then the digest of each .RepoDigests entry. They all name one
+// image ID. An image gets a further digest when only its manifest is rewritten.
+func LocalDigests(ref string) ([]string, error) {
+	out, err := exec.Command("podman", "inspect", "--format", "{{.Digest}}{{range .RepoDigests}} {{.}}{{end}}", ref).Output()
+	if err != nil {
+		return nil, fmt.Errorf("podman inspect %s: %w", ref, err)
+	}
+	var digests []string
+	for _, field := range strings.Fields(string(out)) {
+		if _, digest, ok := SplitDigest(field); ok {
+			field = digest
+		}
+		digests = append(digests, field)
+	}
+	return digests, nil
+}
