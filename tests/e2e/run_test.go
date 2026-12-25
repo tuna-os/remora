@@ -84,3 +84,34 @@ func TestImageChecksAcceptDigestPinnedReference(t *testing.T) {
 		}
 	}
 }
+
+// The booted checks are silent, so a failure must say what the VM looked like.
+func TestBootedVerificationFailureDumpsDiagnostics(t *testing.T) {
+	const harness = `
+source <(sed '/^main "\$@"$/d' run.sh)
+sleep() { :; }
+wait_for_ssh() {
+    boots=$((${boots:-0} + 1))
+    printf '%s' "$boots" > "$WORK_DIR/last_boot_id"
+}
+vm_ssh() {
+    case "$*" in
+        "bash -s -- htop") printf 'sha256:abc' ;;
+        "bash -s -- htop sha256:abc") return 1 ;;
+        *ostree-finalize-staged*) echo "vm diagnostics" ;;
+    esac
+}
+run_vm_tests
+`
+	cmd := exec.Command("bash", "-c", harness)
+	cmd.Env = append(os.Environ(), "WORK_DIR="+t.TempDir(), "KEEP_WORK_DIR=1", "TEST_PKG=htop")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("run_vm_tests succeeded despite a failed booted check:\n%s", out)
+	}
+	for _, want := range []string{"vm diagnostics", "booted deployment verification failed"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}

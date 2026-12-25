@@ -368,8 +368,8 @@ EOF
     [ "$boot_id_1" != "$boot_id_2" ] || die "boot_id did not change across reboot"
 
     step "Verifying booted layered deployment, package, overlay, and build script..."
-    vm_ssh bash -s -- "$TEST_PKG" "$staged_digest" <<'EOF'
-set -euo pipefail
+    if ! vm_ssh bash -s -- "$TEST_PKG" "$staged_digest" <<'EOF'
+set -euxo pipefail
 pkg="$1"
 expected_digest="$2"
 
@@ -387,6 +387,11 @@ test "$(cat /usr/share/remora-e2e-buildfile)" = "remora-e2e-buildfile-ok"
 status_out=$(remora status)
 grep -q 'localhost/remora:latest' <<<"$status_out"
 EOF
+    then
+        # -b -1 is the boot that had to finalize the staged deployment.
+        vm_ssh "bootc status --json; journalctl -b -1 -u ostree-finalize-staged.service --no-pager; journalctl -b -u remora-build.service --no-pager | tail -n 100" >&2 || true
+        die "booted deployment verification failed"
+    fi
 
     step "Verifying no-op rebuild invariant on booted host..."
     vm_ssh bash <<'EOF'
