@@ -155,3 +155,22 @@ func TestNoopFailures(t *testing.T) {
 		})
 	}
 }
+
+// The boot-time rebuild must not leave a deployment staged. When it does, the
+// report has to say what was staged over what, and what the build changed.
+func TestStagedAfterBootReportsDigestsAndCache(t *testing.T) {
+	stubJournal(t, noopJournal)
+	old := noisyStubs["bootc"]
+	t.Cleanup(func() { noisyStubs["bootc"] = old })
+	noisyStubs["bootc"] = strings.Replace(old, `s=$d;`, `s=$(echo "$d" | sed "s/sha256:staged/sha256:rebuilt/g");`, 1)
+	_, stderr, err := runVerify(t, "sha256:rebuilt",
+		"record_context_state\nverify_booted htop sha256:staged", inActions, "CONTEXT_DIR="+t.TempDir(),
+		"CONTEXT_STATE="+filepath.Join(t.TempDir(), "state"))
+	if err == nil {
+		t.Fatal("want a failure")
+	}
+	wantAll(t, annotation(t, stderr), ".status.staged == null",
+		"digest before: sha256:staged\ndigest after:  sha256:rebuilt\n",
+		"[2/2] 2/5: RUN set -eu: Using cache", "[2/2] 5/5: RUN set -eu: no cache",
+		"no switching, no-op, hold or error line in remora-build.service")
+}

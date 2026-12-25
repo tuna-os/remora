@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -98,8 +99,12 @@ func checkDump(t *testing.T, stderr string, err error, failed string, want ...st
 		t.Fatalf("dump must end with the failed command %q and then the status, ends with:\n%s", failed, tail)
 	}
 	summary := strings.Split(tail[stagedAt+1:], "\n")
-	if last := len(summary) - 1; strings.HasPrefix(summary[last], "[e2e ERROR] ") {
-		summary = summary[:last]
+	// A check that found a deployment staged compares the images after it.
+	if i := slices.Index(summary, "--- no-op rebuild diagnostics"); i >= 0 {
+		summary = summary[:i]
+	}
+	for len(summary) > 0 && strings.HasPrefix(summary[len(summary)-1], "[e2e ") {
+		summary = summary[:len(summary)-1]
 	}
 	status := `{"image":"` + pinnedImage + `","transport":"containers-storage","imageDigest":"sha256:staged"}`
 	if len(summary) > 10 || summary[1] != "booted: "+status || summary[len(summary)-1] != "switching to ref-9" {

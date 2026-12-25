@@ -38,8 +38,9 @@ CURRENT_STEP="startup"
 # Lines that look like key material. They are never reported.
 KEY_MATERIAL='PRIVATE KEY|ssh-(ed25519|rsa|dss) |ecdsa-sha2-|SHA256:[A-Za-z0-9+/]{43}|^[A-Za-z0-9+/=]{40,}$'
 FAILED_CMD=""
-# One annotation per run. A file, so that subshells share it.
-rm -f "$WORK_DIR/annotated"
+# One annotation per run, and the reason from die. Files, so that subshells
+# share them.
+rm -f "$WORK_DIR/annotated" "$WORK_DIR/reason"
 
 step() {
     CURRENT_STEP="$*"
@@ -49,6 +50,7 @@ step() {
 die() {
     printf '[e2e ERROR] %s\n' "$*" >&2
     annotate "$*"
+    printf '%s' "$*" >"$WORK_DIR/reason" || true
     exit 1
 }
 
@@ -73,11 +75,14 @@ annotate() {
 }
 
 cleanup() {
-    local status=$?
+    local status=$? reason=""
     # A command that failed under set -e did not go through die.
     if [ "$status" -ne 0 ]; then
         annotate "exit status $status in step: $CURRENT_STEP
 $FAILED_CMD"
+        # Read before the work directory goes.
+        reason=$(cat "$WORK_DIR/reason" 2>/dev/null) ||
+            reason="exit status $status in step: $CURRENT_STEP $FAILED_CMD"
     fi
     if [ -n "$TAIL_PID" ]; then
         kill "$TAIL_PID" 2>/dev/null || true
@@ -101,6 +106,10 @@ $FAILED_CMD"
     fi
     if [ "$KEEP_WORK_DIR" = "0" ] && [ -d "$WORK_DIR" ]; then
         sudo rm -rf "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR" || true
+    fi
+    # Last, so that the job log ends with the reason.
+    if [ "$status" -ne 0 ]; then
+        printf '[e2e FAILED] %s\n' "${reason//$'\n'/ }" >&2
     fi
 }
 trap cleanup EXIT
@@ -163,16 +172,24 @@ prepare_base_image() {
     step "Building SSH-enabled base image ($INSTALL_IMAGE)..."
     local cf="$WORK_DIR/Containerfile.e2e-base"
     # boot.automount: the installed disk has no separate /boot partition, so
-    # ostree before 2026.7 can fail to finalize the staged deployment at reboot
+    # systemd-gpt-auto-generator automounts the ESP over /boot, and ostree before
+    # 2026.7 can then fail to finalize the staged deployment at reboot
     # (https://github.com/bootc-dev/bootc/issues/2402). Remove the mask once
     # the base image ships ostree 2026.7.
     cat > "$cf" <<EOF
 FROM $BASE_IMAGE
-COPY remora /usr/bin/remora
-RUN chmod 0755 /usr/bin/remora && systemctl enable sshd && \\
+COPY remora /tmp/remora
+# The documented install path. It is part of the image, so the init step also
+# puts the binary in the overlay of the layered image.
+RUN mkdir -p "\$(readlink -m /usr/local/bin)" && \\
+    install -m 0755 /tmp/remora /usr/local/bin/remora && rm /tmp/remora
+RUN systemctl enable sshd && \\
     mkdir -p /etc/ssh/sshd_config.d && \\
     printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/90-e2e.conf && \\
     systemctl mask bootc-fetch-apply-updates.timer boot.automount
+# Keep the journal across the reboot, for diagnostics of a failed run.
+RUN mkdir -p /etc/systemd/journald.conf.d && \\
+    printf '[Journal]\nStorage=persistent\n' > /etc/systemd/journald.conf.d/90-e2e.conf
 EOF
     sudo podman build --quiet -t "$INSTALL_IMAGE" -f "$cf" "$WORK_DIR"
 }
@@ -345,11 +362,11 @@ export SYSTEMD_COLORS=0
     echo '--- remora status'
     remora status | head -n 10
     echo '--- bootc status: staged and booted'
-    bootc status --json | jq -c '.status | {staged}, {booted}'
+    bootc status --json | jq -c '.status | {staged}, {booted}, {rollback}'
     echo '--- localhost/remora:latest digest'
     podman inspect --format '{{.Digest}}' localhost/remora:latest | head -n 2
     echo '--- findmnt /boot'
-    findmnt /boot | head -n 4
+    findmnt -R /boot | head -n 4
     echo '--- systemctl status boot.mount boot.automount ostree-finalize-staged.service'
     systemctl status --no-pager -n 5 boot.mount boot.automount ostree-finalize-staged.service | head -n 30
     echo '--- journalctl: remora-build.service'
@@ -370,8 +387,9 @@ for d in staged booted; do
     echo "$d: $(bootc status --json </dev/null 2>&1 | jq -c --arg d "$d" '.status[$d] | if . == null then . else
         {image: .image.image.image, transport: .image.image.transport, imageDigest: .image.imageDigest} end' 2>&1 | head -n 1)"
 done
-journalctl --no-pager -u remora-build.service </dev/null 2>&1 |
-    grep -E 'switching to|nothing to do|held by rollback|[Ee]rror' | tail -n 6 | cut -c 1-300
+decisions=$(journalctl --no-pager -u remora-build.service </dev/null 2>&1 |
+    grep -E 'switching to|nothing to do|held by rollback|[Ee]rror' | tail -n 6 | cut -c 1-300)
+echo "${decisions:-no switching, no-op, hold or error line in remora-build.service}"
 EOF
 }
 
@@ -603,7 +621,7 @@ check_failed() {
     vm_summary >&2 || true
     local build_error noop="" digests
     build_error=$(build_error_block)
-    # Only the no-op check prints this, once the rebuild has succeeded.
+    # A check prints this when a successful rebuild led to the failure.
     if grep -q '^no-op digests: ' "$WORK_DIR/check.err"; then
         digests=$(sed -n 's/^no-op digests: //p' "$WORK_DIR/check.err")
         noop=$(noop_block "${digests% *}" "${digests#* }" | grep -avE "$KEY_MATERIAL") || true
@@ -620,23 +638,51 @@ $(tail -n 4 "$WORK_DIR/check.err" | cut -c 1-150)
 $(vm_annotation_state)"
     [ -z "$build_error" ] || printf '%s\n' "$build_error" >&2
     [ -z "$noop" ] || printf '%s\n' "$noop" >&2
-    die "$label failed"
+    local detail
+    detail=$(grep '^check failed: line ' "$WORK_DIR/check.err" | tail -n 1) || true
+    detail=${detail:-$(tail -n 1 "$WORK_DIR/check.err")}
+    detail=${detail#check failed: }
+    # Not "failed: line", which would read as a second "check failed: line".
+    die "$label failed${detail:+ (${detail:0:200})}"
 }
 
 # Runs the script on stdin in the VM. The arguments after the label and the
 # diagnostics mode ("previous-boot" or "") are the script's. Its stderr is held
 # back until it ends; a failure reports the failed command and the VM's state.
+# Command substitutions inherit the trap, where a non-zero status can be
+# expected, so only the script's own shell reports. A real failure in one still
+# fails the command around it.
 vm_check() {
     local label="$1" mode="$2"
     shift 2
     {
         cat <<'EOF'
 set -Eeuo pipefail
-trap 'echo "check failed: line $LINENO: $BASH_COMMAND" >&2' ERR
+trap '[ "$BASH_SUBSHELL" -ne 0 ] || echo "check failed: line $((LINENO - 2)): $BASH_COMMAND" >&2' ERR
 EOF
         cat
     } | vm_ssh bash -s -- "$@" 2>"$WORK_DIR/check.err" || check_failed "$label" "$mode"
     cat "$WORK_DIR/check.err" >&2
+}
+
+# SSH is back before boot has finished, and remora-build.service runs at boot.
+wait_for_boot_build() {
+    vm_check "boot wait" previous-boot <<'EOF'
+# A degraded system also exits non-zero; only 124 means boot did not finish.
+status=0
+timeout 900 systemctl is-system-running --wait || status=$?
+if [ "$status" -eq 124 ]; then
+    echo "boot did not finish within 900s" >&2
+    exit 1
+fi
+state=$(systemctl is-active remora-build.service || true)
+case "$state" in
+    failed | activating)
+        echo "remora-build.service is $state after boot" >&2
+        exit 1
+        ;;
+esac
+EOF
 }
 
 # Prints the staged image digest on stdout; diagnostics go to stderr.
@@ -663,17 +709,27 @@ EOF
 }
 
 verify_booted() {
-    vm_check "booted deployment verification" previous-boot "$1" "$2" <<'EOF'
+    vm_check "booted deployment verification" previous-boot "$1" "$2" "${3:-}" <<'EOF'
 pkg="$1"
 expected_digest="$2"
+base_before_reboot="$3"
 
 bootc status --json | jq -e --arg d "$expected_digest" '
     (.status.booted.image as $i | $i.image.image |
         . == "localhost/remora:latest" or . == "localhost/remora:latest@" + $i.imageDigest) and
     .status.booted.image.image.transport == "containers-storage" and
-    .status.booted.image.imageDigest == $d and
-    .status.staged == null
+    .status.booted.image.imageDigest == $d
 ' >/dev/null
+
+# The boot-time rebuild stages a new image if the upstream base moved.
+if [ -z "$base_before_reboot" ] || [ "$(cat /etc/remora/base)" = "$base_before_reboot" ]; then
+    staged=$(bootc status --json | jq -r '.status.staged.image.imageDigest // empty')
+    # Has the report compare the two images and list the build's cache misses.
+    [ -z "$staged" ] || echo "no-op digests: $expected_digest $staged" >&2
+    bootc status --json | jq -e '.status.staged == null' >/dev/null
+else
+    echo "Upstream base moved since install; skipping the staged check" >&2
+fi
 
 rpm -q "$pkg"
 command -v "$pkg" >/dev/null
@@ -685,8 +741,9 @@ EOF
 }
 
 verify_noop() {
-    vm_check "no-op rebuild check" previous-boot "$CONTEXT_DIR" <<'EOF'
+    vm_check "no-op rebuild check" previous-boot "$CONTEXT_DIR" "${1:-}" <<'EOF'
 context="$1"
+base_before_reboot="$2"
 base_before=$(cat "$context/base")
 digest_before=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
 id_before=$(podman image inspect --format '{{.Id}}' localhost/remora:latest)
@@ -702,8 +759,12 @@ if [ "$base_before" = "$base_after" ]; then
     # The same image, not the same manifest digest: podman can rewrite only the
     # manifest, and then records the booted digest next to the new one.
     test "$id_before" = "$id_after"
-    podman image inspect localhost/remora:latest | jq -e --arg booted "$booted_digest" '.[0] | [.Digest, (.RepoDigests[]? | split("@")[1])] | index($booted) != null' >/dev/null
-    bootc status --json | jq -e '.status.staged == null' >/dev/null
+    # A base that moved before this check left another image booted, and the
+    # boot-time rebuild's deployment staged.
+    if [ -z "$base_before_reboot" ] || [ "$base_after" = "$base_before_reboot" ]; then
+        podman image inspect localhost/remora:latest | jq -e --arg booted "$booted_digest" '.[0] | [.Digest, (.RepoDigests[]? | split("@")[1])] | index($booted) != null' >/dev/null
+        bootc status --json | jq -e '.status.staged == null' >/dev/null
+    fi
 else
     echo "Upstream base moved mid-run ($base_before -> $base_after); skipping the no-op check"
 fi
@@ -724,7 +785,7 @@ run_vm_tests() {
 base="$1"
 for i in 1 2 3; do
     podman pull "$base" && exit 0
-    [ "$i" -lt 3 ] || exit 1
+    [ "$i" -lt 3 ] || false
     sleep $((i * 10))
 done
 EOF
@@ -748,10 +809,8 @@ test -f /etc/systemd/system/remora-build.timer
 mkdir -p /etc/remora/system_files/etc/ssh/sshd_config.d
 printf 'PermitRootLogin prohibit-password\n' > /etc/remora/system_files/etc/ssh/sshd_config.d/90-e2e.conf
 printf 'remora-e2e-overlay-ok\n' > /etc/remora/system_files/etc/remora-e2e-marker
-# The layered image is built from the registry base, which has no remora. The
-# booted checks and the build units run it, so the overlay carries it over.
-mkdir -p /etc/remora/system_files/usr/bin
-cp /usr/bin/remora /etc/remora/system_files/usr/bin/remora
+# The layered image is built from the upstream base, which has no remora.
+install -D -m 0755 /usr/local/bin/remora /etc/remora/system_files/usr/local/bin/remora
 
 mkdir -p /etc/remora/build_files
 cat > /etc/remora/build_files/10-e2e.sh <<'SCRIPT'
@@ -773,6 +832,9 @@ EOF
     step "Staged deployment digest: $staged_digest"
     record_context_state
 
+    local base_before_reboot
+    base_before_reboot=$(vm_ssh "cat /etc/remora/base")
+
     step "Rebooting VM into layered remora image..."
     vm_ssh "systemctl reboot" || true
     sleep 5
@@ -780,11 +842,14 @@ EOF
     boot_id_2=$(cat "$WORK_DIR/last_boot_id")
     [ "$boot_id_1" != "$boot_id_2" ] || die "boot_id did not change across reboot"
 
+    step "Waiting for boot and the boot-time rebuild to finish..."
+    wait_for_boot_build
+
     step "Verifying booted layered deployment, package, overlay, and build script..."
-    verify_booted "$TEST_PKG" "$staged_digest"
+    verify_booted "$TEST_PKG" "$staged_digest" "$base_before_reboot"
 
     step "Verifying no-op rebuild invariant on booted host..."
-    verify_noop
+    verify_noop "$base_before_reboot"
 
     step "Verifying remora enable / disable timer lifecycle..."
     vm_check "timer lifecycle check" previous-boot <<'EOF'

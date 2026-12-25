@@ -10,7 +10,7 @@ import (
 
 // The layered image is built from the registry base, not from the e2e base, so
 // it only has remora if the overlay carries it. The booted checks and the build
-// units run /usr/bin/remora.
+// units run /usr/local/bin/remora, the documented install path.
 func TestSetupCarriesRemoraIntoLayeredImage(t *testing.T) {
 	script, err := os.ReadFile("run.sh")
 	if err != nil {
@@ -29,7 +29,7 @@ func TestSetupCarriesRemoraIntoLayeredImage(t *testing.T) {
 	root := t.TempDir()
 	setup = strings.NewReplacer(
 		"/etc/", root+"/etc/",
-		" /usr/bin/remora", " "+root+"/usr/bin/remora",
+		" /usr/local/bin/remora", " "+root+"/usr/local/bin/remora",
 	).Replace(setup)
 	const remora = `#!/bin/sh
 [ "$1" = init ] || exit 0
@@ -38,7 +38,7 @@ echo base@sha256:1 > ROOT/etc/remora/base
 echo FROM base@sha256:1 > ROOT/etc/remora/Containerfile
 touch ROOT/etc/containers/systemd/remora.build ROOT/etc/systemd/system/remora-build.timer
 `
-	bin := filepath.Join(root, "usr/bin/remora")
+	bin := filepath.Join(root, "usr/local/bin/remora")
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +52,7 @@ touch ROOT/etc/containers/systemd/remora.build ROOT/etc/systemd/system/remora-bu
 		t.Fatalf("setup script: %v\n%s", err, out)
 	}
 
-	info, err := os.Stat(filepath.Join(root, "etc/remora/system_files/usr/bin/remora"))
+	info, err := os.Stat(filepath.Join(root, "etc/remora/system_files/usr/local/bin/remora"))
 	if err != nil {
 		t.Fatalf("the overlay must carry remora: %v", err)
 	}

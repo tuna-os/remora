@@ -4,18 +4,20 @@
 
 1. Builds a static `remora` binary (`CGO_ENABLED=0`).
 2. Installs `quay.io/fedora/fedora-bootc:latest` (with `sshd` enabled) onto a raw disk image via `bootc install to-disk`.
-3. Boots the disk in QEMU, where `remora` is already at `/usr/bin/remora` (the e2e base image `COPY`s it in at build time), and runs `remora init`.
-4. Adds a `system_files/` overlay (which also carries the `remora` binary into the layered image) and a `build_files/*.sh` script, then runs `remora install htop` (which builds the layered image with `podman build --timestamp 0` and stages it via `bootc switch`).
-5. Reboots the VM (asserting a new kernel `boot_id`) and verifies:
-   - `bootc status` reports `localhost/remora:latest` with the expected digest,
+3. Boots the disk in QEMU, where `remora` is already at `/usr/local/bin/remora` (the e2e base image installs it there at build time), and runs `remora init`.
+4. Adds a `system_files/` overlay (which also carries `remora` into the layered image, because the upstream base has none) and a `build_files/*.sh` script, then runs `remora install htop` (which builds the layered image with `podman build --timestamp 0` and stages it via `bootc switch`).
+5. Reboots the VM (asserting a new kernel `boot_id`), waits for boot to finish, including the boot-time `remora-build.service`, and verifies:
+   - `bootc status` reports `localhost/remora:latest`, bare or pinned to its own digest, with the expected digest and nothing staged,
    - `htop` is installed and on `PATH`,
    - the `system_files/` overlay and `build_files/` output landed in the booted image.
-6. Runs `remora build` again with unchanged inputs and verifies the no-op rebuild invariant: the local image ID is unchanged, the booted digest is still one of the image's digests, and `bootc status` shows no staged deployment. The manifest digest may differ, because podman can rewrite only the manifest of the same image; `remora apply` must not switch then. The check is skipped if the upstream base image moved mid-run.
+6. Runs `remora build` again with unchanged inputs and verifies the no-op rebuild invariant: the local image ID is unchanged, the booted digest is still one of the image's digests, and `bootc status` shows no staged deployment. The manifest digest may differ, because podman can rewrite only the manifest of the same image; `remora apply` must not switch then. The check is skipped if the upstream base image moved mid-run. If it moved at any time since the install, the booted-digest and staged-deployment checks here and the staged-deployment check in step 5 are skipped.
 7. Exercises `remora enable` and `remora disable` against `remora-build.timer`.
 
-A failed VM step ends the log with the failed command, the staged and booted image, and remora's last decisions. If the image build failed, the log then ends with the build's own output and error, which the GitHub Actions error annotation also carries.
+A failed VM step ends the log with the reason (the step, and the failed command or message), after the staged and booted image and remora's last decisions. On GitHub Actions an `::error::` annotation carries the reason to the check run. If the image build failed, the log also shows the build's own output and error, which the annotation carries too.
 
-If the no-op check fails after the rebuild, the annotation and the end of the log show both manifest digests, which values of the image manifest and config differ, what changed in `/etc/remora` since the first boot, which build steps of this boot used podman's cache, and which image layers differ.
+If a successful rebuild left the wrong result (the no-op check, or a deployment staged after the reboot), the annotation and the log show both digests, which values of the image manifest and config differ from the first boot, what changed in `/etc/remora`, which build steps of this boot used podman's cache, and which image layers differ.
+
+The e2e base image masks `boot.automount`. The installed disk has no separate `/boot` partition, so ostree before 2026.7 can otherwise fail to finalize a staged deployment at reboot ([bootc#2402](https://github.com/bootc-dev/bootc/issues/2402)).
 
 ## Prerequisites
 

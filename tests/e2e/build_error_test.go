@@ -45,9 +45,9 @@ func TestBuildErrorIsReported(t *testing.T) {
 			if strings.Contains(head, "later ") {
 				t.Errorf("annotation holds lines after the error:\n%s", msg)
 			}
-			// The job log ends with the same block, then die's line.
+			// The job log ends with the same block, then the reason, twice.
 			lines := strings.Split(strings.TrimSpace(stderr), "\n")
-			tail := strings.Join(lines[max(0, len(lines)-3):], "\n")
+			tail := strings.Join(lines[max(0, len(lines)-4):], "\n")
 			wantAll(t, tail, "Transaction failed", "exit status 1", "[e2e ERROR] ")
 		})
 	}
