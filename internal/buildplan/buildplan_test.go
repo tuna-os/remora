@@ -1399,3 +1399,93 @@ func TestBuildplanFailuresEmitSlogErrorCategories(t *testing.T) {
 		}
 	})
 }
+
+// A rebuild can rewrite only the manifest of an image, so one image ID gets a
+// second digest. This podman reports sha256:new and still records sha256:old.
+const rewrittenManifest = "#!/bin/sh\ncase \"$*\" in\n" +
+	"*RepoDigests*) echo sha256:new localhost/remora@sha256:new localhost/remora@sha256:old ;;\n" +
+	"*) echo sha256:new ;;\nesac\n"
+
+func TestApplyPlanRecognisesEveryDigestOfTheLocalImage(t *testing.T) {
+	cases := []struct {
+		name, staged, booted, ref string
+		noop                      bool
+	}{
+		{"booted under an older digest", "", "sha256:old", "sha256:old", true},
+		{"staged under an older digest", "sha256:old", "sha256:other", "sha256:old", true},
+		{"different image booted", "", "sha256:other", "sha256:new", false},
+		{"different image staged", "sha256:other", "sha256:old", "sha256:new", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			putOnPath(t, "podman", rewrittenManifest)
+			bootcStatus(t, c.staged, c.booted)
+			m := &manifest.Manifest{}
+			plan, err := ApplyPlan(t.TempDir(), m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := m.ImageTag() + "@" + c.ref; plan.Noop != c.noop || plan.Ref != want {
+				t.Errorf("plan = %+v, want Noop = %v, Ref = %s", plan, c.noop, want)
+			}
+		})
+	}
+}
+
+// An unreadable digest list leaves the single digest to compare.
+func TestApplyPlanWithoutDigestListComparesOneDigest(t *testing.T) {
+	putOnPath(t, "podman", "#!/bin/sh\ncase \"$*\" in *RepoDigests*) exit 1 ;; *) echo sha256:new ;; esac\n")
+	for booted, noop := range map[string]bool{"sha256:new": true, "sha256:old": false} {
+		bootcStatus(t, "", booted)
+		plan, err := ApplyPlan(t.TempDir(), &manifest.Manifest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.Noop != noop {
+			t.Errorf("booted %s: Noop = %v, want %v", booted, plan.Noop, noop)
+		}
+	}
+}
+
+// A rejected image must not come back under a rewritten manifest.
+func TestApplyPlanHoldsAlternateDigest(t *testing.T) {
+	dir := t.TempDir()
+	if err := manifest.SaveHold(dir, manifest.HoldRecord{DerivedDigest: "sha256:old"}); err != nil {
+		t.Fatal(err)
+	}
+	putOnPath(t, "podman", rewrittenManifest)
+	bootcStatus(t, "", "sha256:good")
+	plan, err := ApplyPlan(dir, &manifest.Manifest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.Held {
+		t.Errorf("expected Held=true for an alternate digest of the rejected image, got %+v", plan)
+	}
+}
+
+func TestRollbackRecognisesEveryDigestOfTheLocalImage(t *testing.T) {
+	cases := []struct {
+		name, staged, booted, rollback, rejected string
+		run                                      bool
+	}{
+		{"already rolled back", "", "sha256:good", "sha256:old", "sha256:old", false},
+		{"local build staged", "sha256:old", "sha256:booted", "sha256:good", "sha256:old", true},
+		{"booted and staged both the local image", "sha256:old", "sha256:new", "sha256:good", "sha256:new", true},
+		{"other image in the rollback slot", "", "sha256:booted", "sha256:good", "sha256:booted", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			putOnPath(t, "podman", rewrittenManifest)
+			bootcStatusFull(t, c.staged, c.booted, c.rollback, false, "")
+			res, err := Rollback(dir, &manifest.Manifest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Record.DerivedDigest != c.rejected || res.ExecutedBootcRollback != c.run {
+				t.Errorf("result = %+v, want rejected %s, bootc rollback = %v", res, c.rejected, c.run)
+			}
+		})
+	}
+}

@@ -12,8 +12,12 @@ those do *not* say: what CI actually enforces, and what breaks quietly.
 
 ## The invariant everything rests on: the no-op rebuild
 
-remora's whole value rests on *identical inputs producing an identical image
-digest*, so a nightly rebuild that changed nothing skips the `bootc switch`.
+remora's whole value rests on *identical inputs producing an identical image*
+(the same image ID), so a nightly rebuild that changed nothing skips the
+`bootc switch`. The manifest digest can still differ: podman can rewrite only
+the manifest of an image, for example the encoding of an empty layer, and then
+records both digests in `RepoDigests`. `apply` must not switch then, so it
+compares the staged or booted digest with every digest of the local image.
 Four things hold that up, and each is easy to break with a change that looks
 harmless and passes `go test`:
 

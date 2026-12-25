@@ -44,8 +44,8 @@ switch` only when the built digest changed.
   ├── ExecStartPre:  remora upgrade --no-build   (moves base pin if reachable)
   ├── Main build:    podman build --timestamp 0  ──► localhost/remora:latest
   ├── ExecStartPost: remora apply                ──► buildplan.ApplyPlan
-  │                    ├── local digest == staged/booted digest ──► no-op
-  │                    └── digest changed ──► bootc switch tag@sha256:...
+  │                    ├── staged/booted digest names local image ──► no-op
+  │                    └── otherwise ──► bootc switch tag@sha256:...
   └── ExecStartPost: podman image prune (containers.bootc=1, >168h)
 ```
 

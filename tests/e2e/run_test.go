@@ -57,3 +57,17 @@ func TestQuietGrepPipe(t *testing.T) {
 		}
 	}
 }
+
+// Without this mask, ostree before 2026.7 can fail to finalize a staged
+// deployment on the e2e disk, which has no separate /boot partition
+// (https://github.com/bootc-dev/bootc/issues/2402).
+func TestBaseImageMasksBootAutomount(t *testing.T) {
+	script, err := os.ReadFile("run.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mask := regexp.MustCompile(`(?m)^\s*systemctl mask\b.*\sboot\.automount\b`)
+	if !mask.Match(script) {
+		t.Error("run.sh: the e2e base image must run `systemctl mask ... boot.automount`")
+	}
+}
