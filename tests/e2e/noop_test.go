@@ -11,10 +11,15 @@ import (
 // one layer that the rebuild changes.
 const noopPodman = `case "$*" in
 --version) echo "podman version 5.0.0" ;;
-"image inspect"*) l=aaaa; [ ! -e "$WORK_DIR/rebuilt" ] || l=bbbb
-    echo "[{\"Id\":\"$l\",\"History\":[{\"created_by\":\"base\"},{\"created_by\":\"RUN dnf -y install htop\"}],\"RootFS\":{\"Layers\":[\"sha256:base\",\"sha256:$l\"]}}]" ;;
+"image inspect"*) l=aaaa; t=1; [ ! -e "$WORK_DIR/rebuilt" ] || { l=bbbb; t=2; }
+    pad=$(printf '%0300d' 0)
+    echo "[{\"Id\":\"$l\",\"Config\":{\"Labels\":{\"long\":\"$pad-$t\"}},\"History\":[{\"created_by\":\"base\"},{\"created_by\":\"RUN dnf -y install htop\"}],\"RootFS\":{\"Layers\":[\"sha256:base\",\"sha256:$l\"]}}]" ;;
 *) if [ -e "$WORK_DIR/rebuilt" ]; then echo sha256:new; else echo sha256:old; fi ;;
 esac`
+
+// The manifest names another config after the rebuild.
+const noopSkopeo = `c=old; [ ! -e "$WORK_DIR/rebuilt" ] || c=new
+echo "{\"schemaVersion\":2,\"config\":{\"digest\":\"sha256:cfg-$c\"}}"`
 
 // Two stages, with long RUN heredocs and much output between the steps.
 const noopJournal = `pad=$(printf '%0300d' 0)
@@ -50,6 +55,8 @@ func runNoop(t *testing.T, change string, env ...string) (stderr string, err err
 	old, oldPodman := noisyStubs["remora"], noisyStubs["podman"]
 	t.Cleanup(func() { noisyStubs["remora"], noisyStubs["podman"] = old, oldPodman })
 	noisyStubs["podman"] = noopPodman
+	noisyStubs["skopeo"] = noopSkopeo
+	t.Cleanup(func() { delete(noisyStubs, "skopeo") })
 	noisyStubs["remora"] = `[ "$1" != build ] || : >"$WORK_DIR/rebuilt"; ` + old
 	_, stderr, err = runVerify(t, "", "record_context_state\n"+change+"\nverify_noop", env...)
 	return stderr, err
@@ -79,6 +86,19 @@ func TestFailedNoopCheckReportsContextAndCache(t *testing.T) {
 	wantAll(t, strings.Join(lines[max(0, len(lines)-5):], "\n"), "layer 2: ", "[e2e ERROR] no-op rebuild check failed")
 }
 
+// Unchanged layers and cache hits leave the manifest and config to explain a
+// new digest.
+func TestFailedNoopCheckReportsImageDifferences(t *testing.T) {
+	stubJournal(t, noopJournal)
+	stderr, _ := runNoop(t, `for i in $(seq 200); do : >"$CONTEXT_DIR/added-$i"; done`)
+	wantAll(t, annotation(t, stderr),
+		"manifest.config.digest: sha256:cfg-old -> sha256:cfg-new",
+		"inspect.Id: aaaa -> bbbb",
+		// A long value is shown where it differs.
+		"000-1 -> ", "000-2\n",
+		"[2/2] 2/5: RUN set -eu: Using cache 3333")
+}
+
 // Many changed files must not push the cache lines out of the annotation.
 func TestNoopDiagnosticsAreCapped(t *testing.T) {
 	stubJournal(t, noopJournal)
@@ -98,5 +118,5 @@ func TestNoopDiagnosticsFailureKeepsTheReport(t *testing.T) {
 		t.Fatal("want a failure")
 	}
 	wantAll(t, annotation(t, stderr), "no-op rebuild check failed", `test "$digest_before" = "$digest_after"`,
-		"context: could not compare", "no STEP lines", "layers: could not compare")
+		"context: could not compare", "no STEP lines", "layers: could not compare", "image: could not compare")
 }

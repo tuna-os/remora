@@ -15,7 +15,7 @@
 
 A failed VM step ends the log with the failed command, the staged and booted image, and remora's last decisions. If the image build failed, the log then ends with the build's own output and error, which the GitHub Actions error annotation also carries.
 
-If the no-op rebuild changed the digest, the annotation and the end of the log show both digests, what changed in `/etc/remora` since the first boot, which build steps of this boot used podman's cache, and which image layers differ.
+If the no-op rebuild changed the digest, the annotation and the end of the log show both digests, which values of the image manifest and config differ, what changed in `/etc/remora` since the first boot, which build steps of this boot used podman's cache, and which image layers differ.
 
 ## Prerequisites
 

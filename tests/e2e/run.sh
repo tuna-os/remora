@@ -458,6 +458,14 @@ find "$1" -print0 | sort -z | while IFS= read -r -d '' path; do
     printf '\txattrs=%s\tsha256=%s\n' "${xattrs:-none}" "$sum"
 done
 printf 'podman\t%s\n' "$(podman --version 2>&1 | head -n 1)"
+# Every value of the image's manifest and config. The digest is the manifest's.
+flatten() {
+    jq -r --arg from "$1" 'paths(type != "object" and type != "array") as $p |
+        ($p | map(if type == "number" then "[\(.)]" else ".\(.)" end) | join("")) as $key |
+        "image\t\($from)\($key)\t\(getpath($p) | tostring | gsub("[\t\r\n]+"; " "))"'
+}
+skopeo inspect --raw containers-storage:localhost/remora:latest | flatten manifest
+podman image inspect localhost/remora:latest | jq '.[0] | del(.GraphDriver)' | flatten inspect
 podman image inspect localhost/remora:latest | jq -r '.[0] |
     ([.History[]? | select(.empty_layer != true) | .created_by // ""]) as $by |
     .RootFS.Layers | to_entries[] |
@@ -521,21 +529,43 @@ layer_differences() {
         }' "$1" "$2"
 }
 
+# The values of the image's manifest and config that differ between the states
+# in files $1 and $2, each shown from just before the first difference.
+image_differences() {
+    LC_ALL=C awk -F '\t' '
+        $1 != "image" { next }
+        FILENAME == ARGV[1] { old[$2] = $3; order[++olds] = $2; next }
+        { news++; seen[$2] = 1 }
+        !($2 in old) { out[++n] = "+ " $2 ": " substr($3, 1, 60); next }
+        old[$2] != $3 {
+            was = old[$2]
+            for (i = 1; substr(was, i, 1) == substr($3, i, 1); i++) {}
+            from = i > 60 ? i - 20 : 1
+            out[++n] = $2 ": " substr(was, from, 72) " -> " substr($3, from, 72)
+        }
+        END {
+            if (!olds || !news) { print "image: could not compare, a state is missing"; exit }
+            for (i = 1; i <= olds; i++) if (!(order[i] in seen)) out[++n] = "- " order[i] ": " substr(old[order[i]], 1, 60)
+            if (!n) print "image manifest and config unchanged"
+            for (i = 1; i <= n; i++) print out[i]
+        }' "$1" "$2"
+}
+
 # Each build step of this boot, and whether podman took it from its cache.
 build_cache_steps() {
     vm_ssh journalctl --no-pager -a -o cat -b 0 -u remora-build.service </dev/null 2>/dev/null |
         grep -avE "$KEY_MATERIAL" |
         LC_ALL=C awk '
-            function flush() { if (step != "") print step ": " (cached ? "Using cache" : "no cache"); step = "" }
+            function flush() { if (step != "") print step ": " (cached == "" ? "no cache" : "Using cache" cached); step = "" }
             { sub(/\r$/, "") }
             /^(\[[0-9]+\/[0-9]+\] )?STEP [0-9]+(\/[0-9]+)?: / {
                 flush()
                 if (steps++ && $0 ~ /^(\[1\/[0-9]+\] )?STEP 1[\/:]/) print "--- next build"
                 sub(/STEP /, ""); gsub(/--mount=[^ ]+ +/, "")
-                step = substr($0, 1, 48); cached = 0
+                step = substr($0, 1, 48); cached = ""
                 next
             }
-            /^--> Using cache/ { cached = 1 }
+            /^--> Using cache/ { cached = " " substr($4, 1, 12) }
             END { flush(); if (!steps) print "no STEP lines in remora-build.service" }'
 }
 
@@ -555,9 +585,10 @@ noop_block() {
     vm_ssh cat "$CONTEXT_STATE" </dev/null >"$was" 2>/dev/null
     context_state </dev/null >"$now" 2>/dev/null
     printf -- '--- no-op rebuild diagnostics\ndigest before: %s\ndigest after:  %s\n' "$1" "$2"
-    context_differences "$was" "$now" | capped 1000
-    build_cache_steps | capped 1300
-    layer_differences "$was" "$now" | capped 500
+    image_differences "$was" "$now" | capped 900
+    context_differences "$was" "$now" | capped 600
+    build_cache_steps | capped 1100
+    layer_differences "$was" "$now" | capped 300
 }
 
 # Reports a failed check: the failed command, the VM's state, then the command
