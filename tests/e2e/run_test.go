@@ -116,7 +116,7 @@ func TestDeploymentChecksExpectDigestPinnedRef(t *testing.T) {
 	blocks := map[string]string{
 		"staged": block(`staged_digest=$(vm_check staged "$TEST_PKG" <<'EOF'`, "EOF\n"),
 		// Stop before the checks that need the booted VM itself.
-		"booted": block(`vm_check booted "$TEST_PKG" "$staged_digest" <<'EOF'`, "rpm -q"),
+		"booted": block(`vm_check booted "$TEST_PKG" "$staged_digest" "$base_before_reboot" <<'EOF'`, "rpm -q"),
 	}
 	refs := map[string]bool{
 		"localhost/remora:latest@sha256:built": true,
@@ -133,18 +133,98 @@ func TestDeploymentChecksExpectDigestPinnedRef(t *testing.T) {
 				"remora": `if [ "$1" = list ]; then echo htop; else echo localhost/remora:latest; fi`,
 				"podman": `echo sha256:built`,
 				"bootc":  `echo '` + status + `'`,
+				"cat":    `echo base@old`,
 			} {
 				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+stub+"\n"), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			cmd := exec.Command("bash", "-s", "--", "htop", "sha256:built")
+			cmd := exec.Command("bash", "-s", "--", "htop", "sha256:built", "base@old")
 			cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 			cmd.Stdin = strings.NewReader("set -euo pipefail\n" + body)
 			out, err := cmd.CombinedOutput()
 			if (err == nil) != ok {
 				t.Errorf("%s ref %q: err = %v, want pass = %v\n%s", state, ref, err, ok, out)
+			}
+		}
+	}
+}
+
+// heredoc returns the lines of run.sh between the line start and the line end.
+func heredoc(t *testing.T, start, end string) string {
+	t.Helper()
+	script, err := os.ReadFile("run.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, found := strings.Cut(string(script), start+"\n")
+	body, _, closed := strings.Cut(rest, "\n"+end)
+	if !found || !closed {
+		t.Fatalf("run.sh: block %q not found", start)
+	}
+	return body
+}
+
+// is-enabled exits 1 for a disabled unit. That status is expected inside a
+// passing check, so the ERR trap must not record it.
+func TestExpectedStatusInSubstitutionIsNotAFailure(t *testing.T) {
+	stubs := map[string]string{
+		"remora":    `echo "$1" >"$WORK_DIR/timer"`,
+		"systemctl": `if [ "$(cat "$WORK_DIR/timer")" = enable ]; then echo enabled; else echo disabled; exit 1; fi`,
+	}
+	timer := heredoc(t, `vm_check timer-lifecycle <<'EOF'`, "EOF\n")
+	for name, body := range map[string]string{
+		"timer-lifecycle": "vm_check timer-lifecycle <<'EOF'\n" + timer + "\nEOF\n",
+		// The staged block sets its own trap, which must behave the same.
+		"staged": "vm_check staged <<'EOF'\nset -euo pipefail\n" +
+			heredoc(t, `# Every check below is silent, so say which one failed and what it saw.`, "# Capture first") +
+			"\ntest \"$(echo ok; false)\" = ok\nEOF\n",
+	} {
+		out, code := runScript(t, stubs, body+`test ! -e "$FAILURE_FILE"`+"\n")
+		if code != 0 || strings.Contains(out, "FAILED") || strings.Contains(out, "failed:") {
+			t.Errorf("%s: exit %d, want a silent pass:\n%s", name, code, out)
+		}
+	}
+
+	// A substitution that really fails the check is still recorded, once.
+	out, code := runScript(t, nil, "vm_check real <<'EOF'\nset -euo pipefail\nx=$(false)\nEOF\n")
+	if code == 0 || strings.Count(out, "[e2e FAILED] block real: line 2: x=$(false)") != 1 {
+		t.Errorf("exit %d, want one report of the failed assignment:\n%s", code, out)
+	}
+}
+
+// The boot-time rebuild stages a new image if the upstream base moved since the
+// install. Only then may a deployment be staged after the reboot.
+func TestMovedBaseAllowsStagedDeployment(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed")
+	}
+	blocks := map[string]string{
+		"booted": "vm_check booted htop sha256:built base@old <<'EOF'\n" +
+			heredoc(t, `vm_check booted "$TEST_PKG" "$staged_digest" "$base_before_reboot" <<'EOF'`, "rpm -q"),
+		"no-op-rebuild": "vm_check no-op-rebuild base@old <<'EOF'\n" +
+			heredoc(t, `vm_check no-op-rebuild "$base_before_reboot" <<'EOF'`, "EOF\n"),
+	}
+	for name, block := range blocks {
+		for _, tc := range []struct {
+			base, staged string
+			ok           bool
+		}{
+			{"base@old", "null", true},
+			{"base@old", "{}", false},
+			{"base@new", "{}", true},
+		} {
+			out, code := runScript(t, map[string]string{
+				"cat":    `if [ "$1" = /etc/remora/base ]; then echo ` + tc.base + `; else exec /bin/cat "$@"; fi`,
+				"remora": `:`,
+				"podman": `echo sha256:built`,
+				"bootc": `echo '{"status":{"staged":` + tc.staged + `,"booted":{"image":{"image":` +
+					`{"image":"localhost/remora:latest@sha256:built","transport":"containers-storage"},` +
+					`"imageDigest":"sha256:built"}}}}'`,
+			}, block+"\nEOF\n")
+			if (code == 0) != tc.ok {
+				t.Errorf("%s with %s, staged %s: exit %d, want pass = %v\n%s", name, tc.base, tc.staged, code, tc.ok, out)
 			}
 		}
 	}
@@ -189,8 +269,8 @@ func TestBlocksAfterRebootAreTraced(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, start := range []string{
-		`vm_check booted "$TEST_PKG" "$staged_digest" <<'EOF'`,
-		`vm_check no-op-rebuild <<'EOF'`,
+		`vm_check booted "$TEST_PKG" "$staged_digest" "$base_before_reboot" <<'EOF'`,
+		`vm_check no-op-rebuild "$base_before_reboot" <<'EOF'`,
 	} {
 		if !strings.Contains(string(script), start+"\nset -euxo pipefail\n") {
 			t.Errorf("block %q does not trace its commands", start)
@@ -216,6 +296,15 @@ func TestBootWaitRejectsUnfinishedBuild(t *testing.T) {
 		if msg := "remora-build.service is " + state + " after boot"; strings.Contains(out, msg) == ok {
 			t.Errorf("state %s: output mentions %q = %v\n%s", state, msg, !ok, out)
 		}
+	}
+
+	// A boot that never finishes leaves the service queued, hence "inactive".
+	out, code := runScript(t, map[string]string{
+		"timeout":   `exit 124`,
+		"systemctl": `echo inactive`,
+	}, "wait_for_boot_build\n")
+	if code == 0 || !strings.Contains(out, "boot did not finish within 900s") {
+		t.Errorf("boot wait timeout: exit %d, want a reported failure:\n%s", code, out)
 	}
 
 	script, err := os.ReadFile("run.sh")

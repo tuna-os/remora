@@ -10,7 +10,7 @@
    - `bootc status` reports `localhost/remora:latest@sha256:…` with the expected digest,
    - `htop` is installed and on `PATH`,
    - the `system_files/` overlay and `build_files/` output landed in the booted image.
-6. Runs `remora build` again with unchanged inputs and verifies the local image digest is unchanged and `bootc status` shows no staged deployment (the no-op rebuild invariant). The check is skipped if the upstream base image moved mid-run.
+6. Runs `remora build` again with unchanged inputs and verifies the local image digest is unchanged and `bootc status` shows no staged deployment (the no-op rebuild invariant). The digest check is skipped if the upstream base image moved mid-run. The staged-deployment checks here and in step 5 are skipped if it moved at any time since the install.
 7. Exercises `remora enable` and `remora disable` against `remora-build.timer`.
 
 On failure the log ends with the failed check (or the last host step), after the service journal tail, a short deployment summary and the previous boot's `ostree-finalize-staged.service` journal.

@@ -231,6 +231,9 @@ vm_ssh() {
 
 # Runs the script on stdin in the VM. A failed check there is reported with the
 # block's name, its line and the command, and saved for cleanup to repeat.
+# Command substitutions inherit the trap, where a non-zero status can be
+# expected, so only the block's own shell reports. A real failure in one still
+# fails the command around it.
 vm_check() {
     local name="$1" script
     shift
@@ -238,7 +241,7 @@ vm_check() {
     script=$(
         printf 'block=%q failure_file=%q\n' "$name" "$FAILURE_FILE"
         cat <<'PRELUDE'
-e2e_failed() { local msg="[e2e FAILED] block $block: $1"; msg=${msg//$'\n'/ }; msg=${msg:0:250}; echo "$msg" >&2; echo "$msg" >"$failure_file" || true; }; set -E; trap 'e2e_failed "line $((LINENO - 2)): $BASH_COMMAND"' ERR
+e2e_failed() { [ "$BASH_SUBSHELL" -eq 0 ] || return 0; local msg="[e2e FAILED] block $block: $1"; msg=${msg//$'\n'/ }; msg=${msg:0:250}; echo "$msg" >&2; echo "$msg" >"$failure_file" || true; }; set -E; trap 'e2e_failed "line $((LINENO - 2)): $BASH_COMMAND"' ERR
 PRELUDE
         cat
     )
@@ -249,7 +252,13 @@ PRELUDE
 wait_for_boot_build() {
     vm_check boot-wait <<'EOF'
 set -euo pipefail
-timeout 900 systemctl is-system-running --wait || true
+# A degraded system also exits non-zero; only 124 means boot did not finish.
+status=0
+timeout 900 systemctl is-system-running --wait || status=$?
+if [ "$status" -eq 124 ]; then
+    e2e_failed "boot did not finish within 900s"
+    exit 1
+fi
 state=$(systemctl is-active remora-build.service || true)
 case "$state" in
     failed | activating)
@@ -400,6 +409,7 @@ set -euo pipefail
 pkg="$1"
 # Every check below is silent, so say which one failed and what it saw.
 report() {
+    [ "$BASH_SUBSHELL" -eq 0 ] || return 0
     echo "staged verification failed: $1" >&2
     echo "local digest: ${local_digest:-unset}, staged digest: ${staged_digest:-unset}" >&2
     bootc status --json >&2 || true
@@ -424,6 +434,9 @@ EOF
     )
     step "Staged deployment digest: $staged_digest"
 
+    local base_before_reboot
+    base_before_reboot=$(vm_ssh "cat /etc/remora/base")
+
     step "Rebooting VM into layered remora image..."
     vm_ssh "systemctl reboot" || true
     sleep 5
@@ -435,17 +448,25 @@ EOF
     wait_for_boot_build
 
     step "Verifying booted layered deployment, package, overlay, and build script..."
-    vm_check booted "$TEST_PKG" "$staged_digest" <<'EOF'
+    vm_check booted "$TEST_PKG" "$staged_digest" "$base_before_reboot" <<'EOF'
 set -euxo pipefail
 pkg="$1"
 expected_digest="$2"
+base_before_reboot="$3"
 
 bootc status --json | jq -e --arg d "$expected_digest" '
     .status.booted.image.image.image == "localhost/remora:latest@" + $d and
     .status.booted.image.image.transport == "containers-storage" and
-    .status.booted.image.imageDigest == $d and
-    .status.staged == null
+    .status.booted.image.imageDigest == $d
 ' >/dev/null
+
+# The boot-time rebuild stages a new image if the upstream base moved.
+base_now=$(cat /etc/remora/base)
+if [ "$base_now" = "$base_before_reboot" ]; then
+    bootc status --json | jq -e '.status.staged == null' >/dev/null
+else
+    echo "Upstream base moved since install ($base_before_reboot -> $base_now); skipping staged check"
+fi
 
 rpm -q "$pkg"
 command -v "$pkg" >/dev/null
@@ -456,8 +477,9 @@ grep -q 'localhost/remora:latest' <<<"$status_out"
 EOF
 
     step "Verifying no-op rebuild invariant on booted host..."
-    vm_check no-op-rebuild <<'EOF'
+    vm_check no-op-rebuild "$base_before_reboot" <<'EOF'
 set -euxo pipefail
+base_before_reboot="$1"
 base_before=$(cat /etc/remora/base)
 digest_before=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
 
@@ -467,7 +489,10 @@ base_after=$(cat /etc/remora/base)
 digest_after=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
 if [ "$base_before" = "$base_after" ]; then
     test "$digest_before" = "$digest_after"
-    bootc status --json | jq -e '.status.staged == null' >/dev/null
+    # A base that moved before this block left a deployment staged at boot.
+    if [ "$base_after" = "$base_before_reboot" ]; then
+        bootc status --json | jq -e '.status.staged == null' >/dev/null
+    fi
 else
     echo "Upstream base moved mid-run ($base_before -> $base_after); skipping no-op digest equality check"
 fi
