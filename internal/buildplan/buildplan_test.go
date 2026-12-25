@@ -991,10 +991,28 @@ func TestRollbackReportsHoldRestoreFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("Rollback succeeded when bootc rollback failed")
 	}
-	for _, want := range []string{"bootc rollback", "restoring rollback hold", "is not a regular file"} {
+	for _, want := range []string{"bootc rollback", "exit status 1", "restoring rollback hold", manifest.HoldPath(dir), "is not a regular file"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %q", err, want)
 		}
+	}
+}
+
+// Rollback does not run bootc over an existing hold, so the branch that rewrites
+// the previous one is tested directly.
+func TestRollbackRestoreHoldReportsRewriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := manifest.HoldPath(dir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(os.DevNull, path); err != nil {
+		t.Fatal(err)
+	}
+
+	err := restoreHold(dir, true, []byte("previous"))
+	if err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+		t.Fatalf("restoreHold error = %v, want the failed rewrite", err)
 	}
 }
 

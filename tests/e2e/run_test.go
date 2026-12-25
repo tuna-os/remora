@@ -85,8 +85,8 @@ func TestImageChecksAcceptDigestPinnedReference(t *testing.T) {
 	}
 }
 
-// The booted checks are silent, so a failure must say what the VM looked like.
-func TestBootedVerificationFailureDumpsDiagnostics(t *testing.T) {
+// The deployment checks are silent, so a failure must say what the VM looked like.
+func TestVerificationFailureDumpsDiagnostics(t *testing.T) {
 	const harness = `
 source <(sed '/^main "\$@"$/d' run.sh)
 sleep() { :; }
@@ -95,24 +95,32 @@ wait_for_ssh() {
     printf '%s' "$boots" > "$WORK_DIR/last_boot_id"
 }
 vm_ssh() {
+    if [ "$*" = "$FAIL_CHECK" ]; then return 1; fi
     case "$*" in
         "bash -s -- htop") printf 'sha256:abc' ;;
-        "bash -s -- htop sha256:abc") return 1 ;;
-        *ostree-finalize-staged*) echo "vm diagnostics" ;;
+        *"$DIAGNOSTICS"*) echo "vm diagnostics" ;;
     esac
 }
 run_vm_tests
 `
-	cmd := exec.Command("bash", "-c", harness)
-	cmd.Env = append(os.Environ(), "WORK_DIR="+t.TempDir(), "KEEP_WORK_DIR=1", "TEST_PKG=htop")
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("run_vm_tests succeeded despite a failed booted check:\n%s", out)
-	}
-	for _, want := range []string{"vm diagnostics", "booted deployment verification failed"} {
-		if !strings.Contains(string(out), want) {
-			t.Errorf("output lacks %q:\n%s", want, out)
-		}
+	for _, tc := range []struct{ slot, failCheck, diagnostics string }{
+		{"staged", "bash -s -- htop", "podman images --digests"},
+		{"booted", "bash -s -- htop sha256:abc", "ostree-finalize-staged"},
+	} {
+		t.Run(tc.slot, func(t *testing.T) {
+			cmd := exec.Command("bash", "-c", harness)
+			cmd.Env = append(os.Environ(), "WORK_DIR="+t.TempDir(), "KEEP_WORK_DIR=1", "TEST_PKG=htop",
+				"FAIL_CHECK="+tc.failCheck, "DIAGNOSTICS="+tc.diagnostics)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("run_vm_tests succeeded despite a failed %s check:\n%s", tc.slot, out)
+			}
+			for _, want := range []string{"vm diagnostics", tc.slot + " deployment verification failed"} {
+				if !strings.Contains(string(out), want) {
+					t.Errorf("output lacks %q:\n%s", want, out)
+				}
+			}
+		})
 	}
 }
 
