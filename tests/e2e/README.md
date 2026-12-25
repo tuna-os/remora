@@ -13,7 +13,7 @@
 6. Runs `remora build` again with unchanged inputs and verifies the local image digest is unchanged and `bootc status` shows no staged deployment (the no-op rebuild invariant). The check is skipped if the upstream base image moved mid-run.
 7. Exercises `remora enable` and `remora disable` against `remora-build.timer`.
 
-A failed VM step ends the log with the failed command, the staged and booted image, and remora's last decisions.
+A failed VM step ends the log with the failed command, the staged and booted image, and remora's last decisions. If the image build failed, the log then ends with the build's own output and error, which the GitHub Actions error annotation also carries.
 
 ## Prerequisites
 

@@ -32,6 +32,8 @@ BOOT_MNT=""
 QEMU_PID=""
 TAIL_PID=""
 CURRENT_STEP="startup"
+# Lines that look like key material. They are never reported.
+KEY_MATERIAL='PRIVATE KEY|ssh-(ed25519|rsa|dss) |ecdsa-sha2-|SHA256:[A-Za-z0-9+/]{43}|^[A-Za-z0-9+/=]{40,}$'
 FAILED_CMD=""
 # One annotation per run. A file, so that subshells share it.
 rm -f "$WORK_DIR/annotated"
@@ -56,7 +58,7 @@ annotate() {
     : >"$WORK_DIR/annotated" || true
     local LC_ALL=C msg
     # Drop anything that looks like key material.
-    msg=$(grep -vE 'PRIVATE KEY|ssh-(ed25519|rsa|dss) |ecdsa-sha2-|SHA256:[A-Za-z0-9+/]{43}|^[A-Za-z0-9+/=]{40,}$' <<<"$1") || true
+    msg=$(grep -vE "$KEY_MATERIAL" <<<"$1") || true
     msg=${msg//'%'/%25}
     msg=${msg//$'\r'/%0D}
     msg=${msg//$'\n'/%0A}
@@ -311,11 +313,15 @@ $(qemu_log_tail)"
     echo "=== QEMU serial log tail ===" >&2
     tail -n 100 "$WORK_DIR/qemu.log" >&2 || true
     # A VM that did not reboot still answers, so report its state too.
+    local build_error=""
     if vm_ssh true 2>/dev/null; then
         vm_diagnostics >&2 || echo "could not collect VM diagnostics" >&2
         vm_summary >&2 || true
+        build_error=$(build_error_block)
         annotate "timed out waiting for $label after ${SSH_TIMEOUT_SEC}s
-$(vm_annotation_state)"
+${build_error:+$build_error
+}$(vm_annotation_state)"
+        [ -z "$build_error" ] || printf '%s\n' "$build_error" >&2
     else
         annotate "timed out waiting for $label after ${SSH_TIMEOUT_SEC}s; SSH does not answer
 $(qemu_log_tail)"
@@ -382,6 +388,45 @@ done
 EOF
 }
 
+# Why the image build failed in this boot: the output before podman's first
+# error, then the end of that error, which spans lines because the RUN heredoc
+# is part of it. Prints nothing without such an error. Keeps the end within
+# 2900 bytes as annotate escapes them, so that the cause is not cut off.
+vm_build_error() {
+    vm_ssh journalctl --no-pager -a -o cat -b 0 -u remora-build.service </dev/null 2>/dev/null |
+        grep -avE "$KEY_MATERIAL" |
+        LC_ALL=C awk '
+            { sub(/\r$/, ""); gsub(/\r/, " "); gsub(/\033\[[0-9;?]*[a-zA-Z]/, "") }
+            found && /^(remora-build\.service: |Failed to start )/ { done = 1 }
+            done { next }
+            !found && /Error: building at STEP/ { found = 1; err = $0; next }
+            found {
+                err = err " " $0
+                if (length(err) > 200) { cut = 1; err = substr(err, length(err) - 199) }
+                next
+            }
+            NF { before[++n % 15] = substr($0, 1, 200) }
+            END {
+                if (!found) exit
+                for (i = (n > 15 ? n - 14 : 1); i <= n; i++) out[++m] = before[i % 15]
+                if (cut || length(err) > 200) err = "Error: building at STEP [...] " substr(err, length(err) - 199)
+                out[++m] = err
+                for (first = m + 1; first > 1; first--) {
+                    line = out[first - 1]
+                    size += length(line) + 2 * gsub(/%/, "%", line) + 3
+                    if (size > 2900) break
+                }
+                for (i = first; i <= m; i++) print out[i]
+            }' || true
+}
+
+# vm_build_error under its heading, or nothing.
+build_error_block() {
+    local found
+    found=$(vm_build_error) || true
+    [ -z "$found" ] || printf -- '--- remora-build.service error\n%s' "$found"
+}
+
 # The end of the serial console, without terminal escape codes.
 qemu_log_tail() {
     sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1b[()][A-Z0-9]//g; s/\x1b.\?//g; s/\r//g' "$WORK_DIR/qemu.log" 2>/dev/null |
@@ -398,13 +443,18 @@ check_failed() {
     echo "--- $label: failed command" >&2
     tail -n 8 "$WORK_DIR/check.err" >&2
     vm_summary >&2 || true
-    # The failed command comes first, so that truncation cannot drop it.
+    local build_error
+    build_error=$(build_error_block)
+    # The failed command and the build error come first, so that truncation
+    # cannot drop them.
     annotate "$label failed
 $(sed -n '/^check failed: line /,$p' "$WORK_DIR/check.err" | head -c 300)
---- check.err
+${build_error:+$build_error
+}--- check.err
 $(tail -n 4 "$WORK_DIR/check.err" | cut -c 1-150)
 --- VM state
 $(vm_annotation_state)"
+    [ -z "$build_error" ] || printf '%s\n' "$build_error" >&2
     die "$label failed"
 }
 
