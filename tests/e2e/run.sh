@@ -13,7 +13,10 @@
 
 set -euo pipefail
 
-BASE_IMAGE="${BASE_IMAGE:-quay.io/fedora/fedora-bootc:latest}"
+# Pinned to 44: on latest (45.20261224.0), staged finalization failed with
+# "Remounting /boot read-write: Invalid argument" (#297). Go back to latest once
+# that is fixed.
+BASE_IMAGE="${BASE_IMAGE:-quay.io/fedora/fedora-bootc:44}"
 TEST_PKG="${TEST_PKG:-htop}"
 DISK_SIZE="${DISK_SIZE:-24G}"
 FILESYSTEM="${FILESYSTEM:-xfs}"

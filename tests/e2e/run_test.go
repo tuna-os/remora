@@ -115,3 +115,21 @@ run_vm_tests
 		}
 	}
 }
+
+// Staged finalization fails on fedora-bootc 45 (#297), so the default is pinned.
+func TestDefaultBaseImage(t *testing.T) {
+	for override, want := range map[string]string{
+		"":                       "quay.io/fedora/fedora-bootc:44",
+		"example.com/base:other": "example.com/base:other",
+	} {
+		cmd := exec.Command("bash", "-c", `source <(sed '/^main "\$@"$/d' run.sh); printf '%s' "$BASE_IMAGE"`)
+		cmd.Env = append(os.Environ(), "BASE_IMAGE="+override, "WORK_DIR="+t.TempDir(), "KEEP_WORK_DIR=1")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(out) != want {
+			t.Errorf("BASE_IMAGE=%q gives %q, want %q", override, out, want)
+		}
+	}
+}
