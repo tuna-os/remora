@@ -61,7 +61,9 @@ func runVerify(t *testing.T, localDigest, call string, env ...string) (stdout, s
 	cmd.Env = append(os.Environ(),
 		"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"WORK_DIR="+dir, "KEEP_WORK_DIR=1", "LOCAL_DIGEST="+localDigest,
-		"IMAGE="+pinnedImage, "BOOTED_ONLY=")
+		"IMAGE="+pinnedImage, "BOOTED_ONLY=",
+		// Off unless a test asks, so that CI sees the same output as here.
+		"GITHUB_ACTIONS=false")
 	cmd.Env = append(cmd.Env, env...)
 	var out, errOut strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errOut

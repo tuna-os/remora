@@ -11,7 +11,7 @@
 #   partprobe, udevadm, ssh, scp, ssh-keygen, jq, truncate, sudo.
 # Hardware KVM (/dev/kvm) is strongly recommended; falls back to TCG if absent.
 
-set -euo pipefail
+set -Eeuo pipefail
 
 BASE_IMAGE="${BASE_IMAGE:-quay.io/fedora/fedora-bootc:latest}"
 TEST_PKG="${TEST_PKG:-htop}"
@@ -31,17 +31,49 @@ MNT_DIR=""
 BOOT_MNT=""
 QEMU_PID=""
 TAIL_PID=""
+CURRENT_STEP="startup"
+FAILED_CMD=""
+# One annotation per run. A file, so that subshells share it.
+rm -f "$WORK_DIR/annotated"
 
 step() {
+    CURRENT_STEP="$*"
     printf '[e2e %s] %s\n' "$(date -u +%H:%M:%S)" "$*"
 }
 
 die() {
     printf '[e2e ERROR] %s\n' "$*" >&2
+    annotate "$*"
     exit 1
 }
 
+# In GitHub Actions, reports a failure on the check run itself, which can be
+# read without the job log. Only the first call reports. Goes to stderr because
+# verify_staged's stdout is captured.
+annotate() {
+    [ "${GITHUB_ACTIONS:-}" = true ] || return 0
+    [ ! -e "$WORK_DIR/annotated" ] || return 0
+    : >"$WORK_DIR/annotated" || true
+    local LC_ALL=C msg
+    # Drop anything that looks like key material.
+    msg=$(grep -vE 'PRIVATE KEY|ssh-(ed25519|rsa|dss) |ecdsa-sha2-|SHA256:[A-Za-z0-9+/]{43}|^[A-Za-z0-9+/=]{40,}$' <<<"$1") || true
+    msg=${msg//'%'/%25}
+    msg=${msg//$'\r'/%0D}
+    msg=${msg//$'\n'/%0A}
+    msg=${msg:0:3500}
+    # Do not end in half an escape.
+    msg=${msg%'%'}
+    msg=${msg%'%'?}
+    printf '::error title=e2e::%s\n' "$msg" >&2
+}
+
 cleanup() {
+    local status=$?
+    # A command that failed under set -e did not go through die.
+    if [ "$status" -ne 0 ]; then
+        annotate "exit status $status in step: $CURRENT_STEP
+$FAILED_CMD"
+    fi
     if [ -n "$TAIL_PID" ]; then
         kill "$TAIL_PID" 2>/dev/null || true
     fi
@@ -67,6 +99,7 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+trap 'FAILED_CMD="line $LINENO: $BASH_COMMAND"' ERR
 
 find_ovmf() {
     local pair code vars
@@ -253,6 +286,8 @@ wait_for_ssh() {
         if ! kill -0 "$QEMU_PID" 2>/dev/null; then
             echo "=== QEMU serial log tail ===" >&2
             tail -n 100 "$WORK_DIR/qemu.log" >&2 || true
+            annotate "QEMU exited unexpectedly while waiting for $label
+$(qemu_log_tail)"
             die "QEMU exited unexpectedly while waiting for $label"
         fi
         if boot_id=$(vm_ssh "cat /proc/sys/kernel/random/boot_id" 2>/dev/null) && [ -n "$boot_id" ]; then
@@ -279,6 +314,11 @@ wait_for_ssh() {
     if vm_ssh true 2>/dev/null; then
         vm_diagnostics >&2 || echo "could not collect VM diagnostics" >&2
         vm_summary >&2 || true
+        annotate "timed out waiting for $label after ${SSH_TIMEOUT_SEC}s
+$(vm_annotation_state)"
+    else
+        annotate "timed out waiting for $label after ${SSH_TIMEOUT_SEC}s; SSH does not answer
+$(qemu_log_tail)"
     fi
     die "timed out waiting for $label after ${SSH_TIMEOUT_SEC}s"
 }
@@ -326,6 +366,28 @@ journalctl --no-pager -u remora-build.service </dev/null 2>&1 |
 EOF
 }
 
+# The VM's state for an annotation. Each part is capped so that all of them fit.
+vm_annotation_state() {
+    local summary
+    summary=$(vm_summary 2>/dev/null) || true
+    head -n 2 <<<"$summary" | cut -c 1-250
+    tail -n +3 <<<"$summary" | tail -n 3 | cut -c 1-150
+    vm_ssh bash -s <<'EOF' 2>/dev/null || echo "could not collect VM state"
+rpm -q ostree bootc </dev/null 2>&1 | head -n 2 | cut -c 1-80
+for boot in -1 0; do
+    echo "--- ostree-finalize-staged.service, boot $boot"
+    journalctl --no-pager -o cat -b "$boot" -u ostree-finalize-staged.service </dev/null 2>&1 |
+        tail -n 3 | cut -c 1-150
+done
+EOF
+}
+
+# The end of the serial console, without terminal escape codes.
+qemu_log_tail() {
+    sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1b[()][A-Z0-9]//g; s/\x1b.\?//g; s/\r//g' "$WORK_DIR/qemu.log" 2>/dev/null |
+        grep -v '^[[:space:]]*$' | tail -n 15 | cut -c 1-180 || true
+}
+
 # Reports a failed check: the failed command, the VM's state, then the command
 # again and a short summary.
 check_failed() {
@@ -336,6 +398,13 @@ check_failed() {
     echo "--- $label: failed command" >&2
     tail -n 8 "$WORK_DIR/check.err" >&2
     vm_summary >&2 || true
+    # The failed command comes first, so that truncation cannot drop it.
+    annotate "$label failed
+$(sed -n '/^check failed: line /,$p' "$WORK_DIR/check.err" | head -c 300)
+--- check.err
+$(tail -n 4 "$WORK_DIR/check.err" | cut -c 1-150)
+--- VM state
+$(vm_annotation_state)"
     die "$label failed"
 }
 

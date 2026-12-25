@@ -68,7 +68,7 @@ const fakeVM = `vm_ssh() {
     local script
     if [ "$1" != bash ]; then script="$*"; else script=$(cat); fi
     case "$script" in
-    *"bootc status: staged and booted"* | *"for d in staged booted"*) bash -s -- "${@:4}" <<<"$script" ;;
+    *"bootc status: staged and booted"* | *"for d in staged booted"* | *"for boot in -1 0"*) bash -s -- "${@:4}" <<<"$script" ;;
     *"$FAIL_AT"*) { grep -E '^(set|trap) ' <<<"$script"; echo false; } | bash ;;
     esac
 }
