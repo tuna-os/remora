@@ -308,7 +308,21 @@ export SYSTEMD_COLORS=0
 EOF
 }
 
-# Reports a failed check: the failed command, the VM's state, the command again.
+# The last lines of a failed check's report: the staged and booted image, and
+# what remora last decided. Kept short so that the reported tail holds it.
+vm_summary() {
+    vm_ssh bash -s <<'EOF'
+for d in staged booted; do
+    echo "$d: $(bootc status --json </dev/null 2>&1 | jq -c --arg d "$d" '.status[$d] | if . == null then . else
+        {image: .image.image.image, transport: .image.image.transport, imageDigest: .image.imageDigest} end' 2>&1 | head -n 1)"
+done
+journalctl --no-pager -u remora-build.service </dev/null 2>&1 |
+    grep -E 'switching to|nothing to do|held by rollback|[Ee]rror' | tail -n 6 | cut -c 1-300
+EOF
+}
+
+# Reports a failed check: the failed command, the VM's state, then the command
+# again and a short summary.
 check_failed() {
     local label="$1"
     shift
@@ -316,6 +330,7 @@ check_failed() {
     vm_diagnostics "$@" >&2 || echo "could not collect VM diagnostics" >&2
     echo "--- $label: failed command" >&2
     tail -n 8 "$WORK_DIR/check.err" >&2
+    vm_summary >&2 || true
     die "$label failed"
 }
 
@@ -332,7 +347,8 @@ status_out=$(remora status)
 grep -q 'localhost/remora:latest' <<<"$status_out"
 bootc status --json | jq -e '
     .status.staged != null and
-    .status.staged.image.image.image == "localhost/remora:latest" and
+    (.status.staged.image as $i | $i.image.image |
+        . == "localhost/remora:latest" or . == "localhost/remora:latest@" + $i.imageDigest) and
     .status.staged.image.image.transport == "containers-storage"
 ' >/dev/null
 local_digest=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
@@ -351,7 +367,8 @@ pkg="$1"
 expected_digest="$2"
 
 bootc status --json | jq -e --arg d "$expected_digest" '
-    .status.booted.image.image.image == "localhost/remora:latest" and
+    (.status.booted.image as $i | $i.image.image |
+        . == "localhost/remora:latest" or . == "localhost/remora:latest@" + $i.imageDigest) and
     .status.booted.image.image.transport == "containers-storage" and
     .status.booted.image.imageDigest == $d and
     .status.staged == null
