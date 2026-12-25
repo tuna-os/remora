@@ -2,8 +2,8 @@
 
 This guide covers diagnosing failed or hung `remora` builds, inspecting the
 generated build context, running `podman build` manually, resolving common error
-messages, and checking why automatic rebuilds did not run or produce a new
-deployment.
+messages, checking why automatic rebuilds did not run or produce a new
+deployment, and recovering a staged update that was lost at shutdown.
 
 If a rebuild succeeded and staged a deployment that broke the system at
 runtime, follow the
@@ -371,6 +371,10 @@ the package layer, fixing a build script reuses the cached package layer.
 - Run `sudo remora generate` after editing `/etc/remora/remora.yaml` to
   validate the manifest immediately without starting a build.
 
+### `Remounting /boot read-write: Invalid argument`
+
+See [Staged update is lost at shutdown](#8-staged-update-is-lost-at-shutdown).
+
 ---
 
 ## 6. When to use `--no-build`
@@ -481,3 +485,56 @@ Common causes and fixes:
   sudo remora generate
   sudo systemctl daemon-reload
   ```
+
+---
+
+## 8. Staged update is lost at shutdown
+
+A rebuild stages a deployment, but after the reboot the host is still on the old
+image and nothing is staged. Check the finalize log of the boot that shut down:
+
+```bash
+journalctl -b -1 -u ostree-finalize-staged.service
+```
+
+This section applies if it shows:
+
+```
+error: Remounting /boot read-write: Invalid argument
+```
+
+**Cause:** `systemd-gpt-auto-generator` puts `boot.automount` for the unused EFI
+system partition over ostree's `/boot`. When it has idled out, finalization at
+shutdown can fail. This is an ostree bug, not specific to remora
+([bootc#2622](https://github.com/bootc-dev/bootc/issues/2622), a duplicate of
+[bootc#2402](https://github.com/bootc-dev/bootc/issues/2402)), fixed in
+[ostree 2026.7](https://github.com/ostreedev/ostree/pull/3690). Check the booted
+version with `ostree --version`.
+
+**Affected disk layouts:** `/boot` is a directory on the root filesystem (no
+separate `/boot` partition), there is an EFI system partition, and `/etc/fstab`
+has no entry for `/boot` or the ESP. A default `bootc install to-disk` creates
+this layout. It was
+[reproduced upstream](https://github.com/ostreedev/ostree/pull/3690) with
+fedora-bootc 44 and 45 (UEFI and BIOS), CentOS Stream 9 and 10 (BIOS), and
+Silverblue with no ESP line in `/etc/fstab`. Hosts with a separate `/boot`
+partition, or a `/boot` or ESP entry in `/etc/fstab`, are not affected.
+
+**Workaround** (affected layouts only, until the booted image has the fixed
+ostree): mask the automount and reboot, then stage the image again and reboot
+into it:
+
+```bash
+sudo systemctl mask boot.automount
+sudo systemctl reboot
+# after the reboot
+sudo remora apply
+sudo systemctl reboot
+```
+
+The mask lives in `/etc`, so later deployments keep it. Once the booted image
+has the fixed ostree, remove it:
+
+```bash
+sudo systemctl unmask boot.automount
+```
