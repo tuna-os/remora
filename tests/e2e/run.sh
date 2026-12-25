@@ -345,7 +345,7 @@ status_out=$(remora status)
 grep -q 'localhost/remora:latest' <<<"$status_out"
 bootc status --json | jq -e '
     .status.staged != null and
-    .status.staged.image.image.image == "localhost/remora:latest" and
+    .status.staged.image.image.image == ("localhost/remora:latest@" + .status.staged.image.imageDigest) and
     .status.staged.image.image.transport == "containers-storage"
 ' >/dev/null
 local_digest=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
@@ -374,7 +374,7 @@ pkg="$1"
 expected_digest="$2"
 
 bootc status --json | jq -e --arg d "$expected_digest" '
-    .status.booted.image.image.image == "localhost/remora:latest" and
+    .status.booted.image.image.image == ("localhost/remora:latest@" + $d) and
     .status.booted.image.image.transport == "containers-storage" and
     .status.booted.image.imageDigest == $d and
     .status.staged == null

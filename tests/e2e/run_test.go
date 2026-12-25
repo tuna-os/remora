@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -54,6 +55,32 @@ func TestQuietGrepPipe(t *testing.T) {
 	} {
 		if got := quietGrepPipe.MatchString(line); got != want {
 			t.Errorf("match %q = %v, want %v", line, got, want)
+		}
+	}
+}
+
+// jqImageCheck matches a jq program in run.sh that asserts a deployment's image.
+var jqImageCheck = regexp.MustCompile(`jq -e (?:--arg d "\$expected_digest" )?'([^']*\.image\.image\.image [^']*)'`)
+
+// remora switches to tag@digest, so that is the image reference bootc reports.
+func TestImageChecksAcceptDigestPinnedReference(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed")
+	}
+	script, err := os.ReadFile("run.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := jqImageCheck.FindAllStringSubmatch(string(script), -1)
+	if len(checks) != 2 {
+		t.Fatalf("found %d image checks in run.sh, want the staged and booted ones", len(checks))
+	}
+	const deployment = `{"image":{"image":{"image":"localhost/remora:latest@sha256:abc","transport":"containers-storage"},"imageDigest":"sha256:abc"}}`
+	for i, slot := range []string{"staged", "booted"} {
+		cmd := exec.Command("jq", "-e", "--arg", "d", "sha256:abc", checks[i][1])
+		cmd.Stdin = strings.NewReader(`{"status":{"` + slot + `":` + deployment + `}}`)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("%s check rejects a digest-pinned reference: %v: %s", slot, err, out)
 		}
 	}
 }
