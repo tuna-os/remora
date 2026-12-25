@@ -31,8 +31,12 @@ MNT_DIR=""
 BOOT_MNT=""
 QEMU_PID=""
 TAIL_PID=""
+LAST_STEP="(none)"
+# Where a failed check block records its reason, inside the VM.
+FAILURE_FILE="${FAILURE_FILE:-/run/remora-e2e-failed}"
 
 step() {
+    LAST_STEP="$*"
     printf '[e2e %s] %s\n' "$(date -u +%H:%M:%S)" "$*"
 }
 
@@ -41,11 +45,23 @@ die() {
     exit 1
 }
 
+# Short state of the VM, for the log of a failed run.
+vm_diagnostics() {
+    vm_ssh "journalctl -b -u remora-build.service --no-pager -n 40 | cut -c1-250" >&2 || true
+    vm_ssh bash >&2 <<'EOF' || true
+bootc status --json | jq -r '.status as $s | ("staged", "booted", "rollback")
+    | "\(.): \($s[.].image.image.image // "none") \($s[.].image.imageDigest // "")"' | cut -c1-250
+echo "localhost/remora:latest: $(podman inspect --format '{{.Digest}}' localhost/remora:latest)"
+EOF
+}
+
 cleanup() {
     # $? is the status the script is exiting with. The checks run in the VM are
     # silent, so on failure show its state before it is stopped.
-    if [ "$?" -ne 0 ] && [ -n "$QEMU_PID" ]; then
-        vm_ssh "bootc status --json; journalctl -b -u remora-build.service --no-pager" >&2 || true
+    local status=$? last_step="$LAST_STEP" failure=""
+    if [ "$status" -ne 0 ] && [ -n "$QEMU_PID" ]; then
+        vm_diagnostics
+        failure=$(vm_ssh "cat $FAILURE_FILE" 2>/dev/null) || failure=""
     fi
     if [ -n "$TAIL_PID" ]; then
         kill "$TAIL_PID" 2>/dev/null || true
@@ -69,6 +85,10 @@ cleanup() {
     fi
     if [ "$KEEP_WORK_DIR" = "0" ] && [ -d "$WORK_DIR" ]; then
         sudo rm -rf "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR" || true
+    fi
+    # Last, so that the job log ends with the reason.
+    if [ "$status" -ne 0 ]; then
+        printf '%s\n' "${failure:-[e2e FAILED] during host step: $last_step}" >&2
     fi
 }
 trap cleanup EXIT
@@ -204,6 +224,37 @@ vm_ssh() {
         root@localhost "$@"
 }
 
+# Runs the script on stdin in the VM. A failed check there is reported with the
+# block's name, its line and the command, and saved for cleanup to repeat.
+vm_check() {
+    local name="$1" script
+    shift
+    # The trap's line numbers count the two prelude lines; subtract them.
+    script=$(
+        printf 'block=%q failure_file=%q\n' "$name" "$FAILURE_FILE"
+        cat <<'PRELUDE'
+e2e_failed() { local msg="[e2e FAILED] block $block: $1"; msg=${msg//$'\n'/ }; msg=${msg:0:250}; echo "$msg" >&2; echo "$msg" >"$failure_file" || true; }; set -E; trap 'e2e_failed "line $((LINENO - 2)): $BASH_COMMAND"' ERR
+PRELUDE
+        cat
+    )
+    vm_ssh bash -s -- "$@" <<<"$script"
+}
+
+# SSH is back before boot has finished, and remora-build.service runs at boot.
+wait_for_boot_build() {
+    vm_check boot-wait <<'EOF'
+set -euo pipefail
+timeout 900 systemctl is-system-running --wait || true
+state=$(systemctl is-active remora-build.service || true)
+case "$state" in
+    failed | activating)
+        e2e_failed "remora-build.service is $state after boot"
+        exit 1
+        ;;
+esac
+EOF
+}
+
 start_vm() {
     local vars="$WORK_DIR/ovmf_vars.fd"
     cp "$OVMF_VARS_TEMPLATE" "$vars"
@@ -289,18 +340,18 @@ run_vm_tests() {
     vm_ssh "remora --help >/dev/null"
 
     step "Pre-pulling base image inside VM (with retries)..."
-    vm_ssh bash -s -- "$BASE_IMAGE" <<'EOF'
+    vm_check pre-pull "$BASE_IMAGE" <<'EOF'
 set -euo pipefail
 base="$1"
 for i in 1 2 3; do
     podman pull "$base" && exit 0
-    [ "$i" -lt 3 ] || exit 1
+    [ "$i" -lt 3 ] || false
     sleep $((i * 10))
 done
 EOF
 
     step "Initializing /etc/remora and staging overlay + build script..."
-    vm_ssh bash -s -- "$BASE_IMAGE" <<'EOF'
+    vm_check init "$BASE_IMAGE" <<'EOF'
 set -euo pipefail
 base="$1"
 mkdir -p /etc/remora
@@ -339,7 +390,7 @@ EOF
 
     step "Verifying staged deployment before reboot..."
     local staged_digest
-    staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'
+    staged_digest=$(vm_check staged "$TEST_PKG" <<'EOF'
 set -euo pipefail
 pkg="$1"
 # Every check below is silent, so say which one failed and what it saw.
@@ -348,7 +399,7 @@ report() {
     echo "local digest: ${local_digest:-unset}, staged digest: ${staged_digest:-unset}" >&2
     bootc status --json >&2 || true
 }
-trap 'report "$BASH_COMMAND"' ERR
+trap 'e2e_failed "line $((LINENO - 2)): $BASH_COMMAND"; report "$BASH_COMMAND"' ERR
 # Capture first: under pipefail, grep -q exiting early can kill remora with SIGPIPE.
 list_out=$(remora list)
 grep -qx "$pkg" <<<"$list_out"
@@ -375,8 +426,11 @@ EOF
     boot_id_2=$(cat "$WORK_DIR/last_boot_id")
     [ "$boot_id_1" != "$boot_id_2" ] || die "boot_id did not change across reboot"
 
+    step "Waiting for boot and the boot-time rebuild to finish..."
+    wait_for_boot_build
+
     step "Verifying booted layered deployment, package, overlay, and build script..."
-    vm_ssh bash -s -- "$TEST_PKG" "$staged_digest" <<'EOF'
+    vm_check booted "$TEST_PKG" "$staged_digest" <<'EOF'
 set -euxo pipefail
 pkg="$1"
 expected_digest="$2"
@@ -397,7 +451,7 @@ grep -q 'localhost/remora:latest' <<<"$status_out"
 EOF
 
     step "Verifying no-op rebuild invariant on booted host..."
-    vm_ssh bash <<'EOF'
+    vm_check no-op-rebuild <<'EOF'
 set -euxo pipefail
 base_before=$(cat /etc/remora/base)
 digest_before=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
@@ -415,7 +469,7 @@ fi
 EOF
 
     step "Verifying remora enable / disable timer lifecycle..."
-    vm_ssh bash <<'EOF'
+    vm_check timer-lifecycle <<'EOF'
 set -euo pipefail
 remora enable
 test "$(systemctl is-enabled remora-build.timer)" = "enabled"

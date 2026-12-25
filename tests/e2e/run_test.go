@@ -66,31 +66,20 @@ func TestStagedVerificationReportsFailedCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, rest, found := strings.Cut(string(script), `staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'`+"\n")
+	_, rest, found := strings.Cut(string(script), `staged_digest=$(vm_check staged "$TEST_PKG" <<'EOF'`+"\n")
 	block, _, closed := strings.Cut(rest, "\nEOF\n")
 	if !found || !closed {
 		t.Fatal("run.sh: staged verification block not found")
 	}
 
 	// The built image and the staged deployment disagree on the digest.
-	bin := t.TempDir()
-	for name, body := range map[string]string{
+	out, code := runScript(t, map[string]string{
 		"remora": `if [ "$1" = list ]; then echo htop; else echo localhost/remora:latest; fi`,
 		"podman": `echo sha256:built`,
 		"bootc":  `echo '{"status":"stub-bootc-status"}'`,
 		"jq":     `input=$(cat); if [ "$1" = -r ]; then echo sha256:staged; fi`,
-	} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	cmd := exec.Command("bash", "-s", "--", "htop")
-	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	cmd.Stdin = strings.NewReader(block)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err == nil {
+	}, "vm_check staged htop <<'EOF'\n"+block+"\nEOF\n")
+	if code == 0 {
 		t.Fatal("verification passed although the digests differ")
 	}
 	for _, want := range []string{
@@ -99,8 +88,8 @@ func TestStagedVerificationReportsFailedCheck(t *testing.T) {
 		"sha256:staged",
 		"stub-bootc-status",
 	} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Errorf("stderr does not mention %q:\n%s", want, stderr.String())
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not mention %q:\n%s", want, out)
 		}
 	}
 }
@@ -125,9 +114,9 @@ func TestDeploymentChecksExpectDigestPinnedRef(t *testing.T) {
 		return body
 	}
 	blocks := map[string]string{
-		"staged": block(`staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'`, "EOF\n"),
+		"staged": block(`staged_digest=$(vm_check staged "$TEST_PKG" <<'EOF'`, "EOF\n"),
 		// Stop before the checks that need the booted VM itself.
-		"booted": block(`vm_ssh bash -s -- "$TEST_PKG" "$staged_digest" <<'EOF'`, "rpm -q"),
+		"booted": block(`vm_check booted "$TEST_PKG" "$staged_digest" <<'EOF'`, "rpm -q"),
 	}
 	refs := map[string]bool{
 		"localhost/remora:latest@sha256:built": true,
@@ -161,49 +150,149 @@ func TestDeploymentChecksExpectDigestPinnedRef(t *testing.T) {
 	}
 }
 
-// The booted and no-op blocks run silent checks too. A failure there must name
-// the check, and show the VM's state while the VM is still up to ask.
-func TestFailureAfterRebootIsReported(t *testing.T) {
-	data, err := os.ReadFile("run.sh")
+// runScript sources run.sh without its final main call, replaces the SSH link
+// with a local shell, puts the stubs first on PATH and runs body. It returns the
+// combined output and the exit status, including what the EXIT trap printed.
+func runScript(t *testing.T, stubs map[string]string, body string) (string, int) {
+	t.Helper()
+	script, err := os.ReadFile("run.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := string(data)
+	lib, found := strings.CutSuffix(string(script), "\nmain \"$@\"\n")
+	if !found {
+		t.Fatal(`run.sh: final main "$@" not found`)
+	}
+	dir := t.TempDir()
+	for name, stub := range stubs {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+stub+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("bash", "-s")
+	cmd.Env = append(os.Environ(),
+		"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"WORK_DIR="+dir, "KEEP_WORK_DIR=1", "FAILURE_FILE="+filepath.Join(dir, "failed"))
+	cmd.Stdin = strings.NewReader(lib + `
+vm_ssh() { bash -c "$*"; }
+kill() { :; }
+wait() { :; }
+` + body)
+	out, _ := cmd.CombinedOutput()
+	return string(out), cmd.ProcessState.ExitCode()
+}
+
+// The booted and no-op blocks run silent checks too, so they trace them.
+func TestBlocksAfterRebootAreTraced(t *testing.T) {
+	script, err := os.ReadFile("run.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, start := range []string{
-		`vm_ssh bash -s -- "$TEST_PKG" "$staged_digest" <<'EOF'`,
-		"step \"Verifying no-op rebuild invariant on booted host...\"\n    vm_ssh bash <<'EOF'",
+		`vm_check booted "$TEST_PKG" "$staged_digest" <<'EOF'`,
+		`vm_check no-op-rebuild <<'EOF'`,
 	} {
-		if !strings.Contains(script, start+"\nset -euxo pipefail\n") {
+		if !strings.Contains(string(script), start+"\nset -euxo pipefail\n") {
 			t.Errorf("block %q does not trace its commands", start)
 		}
 	}
-
-	_, rest, found := strings.Cut(script, "\ncleanup() {\n")
-	body, _, closed := strings.Cut(rest, "\n}\n")
-	if !found || !closed {
-		t.Fatal("run.sh: cleanup not found")
-	}
-	for _, exit := range []string{"0", "1"} {
-		cmd := exec.Command("bash", "-s")
-		cmd.Stdin = strings.NewReader(`set -euo pipefail
-TAIL_PID= BOOT_MNT= MNT_DIR= LOOP_DEV= KEEP_WORK_DIR=1 QEMU_PID=1
-step() { :; }
-kill() { :; }
-wait() { :; }
-vm_ssh() { echo "vm ran: $*"; }
-cleanup() {
-` + body + `
 }
-trap cleanup EXIT
-exit ` + exit + "\n")
-		out, _ := cmd.CombinedOutput()
-		for _, want := range []string{"bootc status --json", "journalctl -b -u remora-build.service"} {
-			if got := strings.Contains(string(out), want); got != (exit == "1") {
-				t.Errorf("exit %s: output mentions %q = %v\n%s", exit, want, got, out)
-			}
+
+// The boot-time remora-build.service can still be running when SSH comes back.
+func TestBootWaitRejectsUnfinishedBuild(t *testing.T) {
+	for state, ok := range map[string]bool{
+		"active": true, "inactive": true, "failed": false, "activating": false,
+	} {
+		out, code := runScript(t, map[string]string{
+			// A degraded system makes is-system-running exit non-zero.
+			"systemctl": `if [ "$1" = is-active ]; then echo ` + state + `; else echo waited "$@"; exit 1; fi`,
+		}, "wait_for_boot_build\n")
+		if (code == 0) != ok {
+			t.Errorf("state %s: exit %d, want pass = %v\n%s", state, code, ok, out)
 		}
-		if code := cmd.ProcessState.ExitCode(); (code == 0) != (exit == "0") {
-			t.Errorf("exit %s: script exited %d", exit, code)
+		if !strings.Contains(out, "waited is-system-running --wait") {
+			t.Errorf("state %s: did not wait for boot to finish:\n%s", state, out)
 		}
+		if msg := "remora-build.service is " + state + " after boot"; strings.Contains(out, msg) == ok {
+			t.Errorf("state %s: output mentions %q = %v\n%s", state, msg, !ok, out)
+		}
+	}
+
+	script, err := os.ReadFile("run.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait := strings.Index(string(script), "\n    wait_for_boot_build\n")
+	booted := strings.Index(string(script), "vm_check booted ")
+	if wait < 0 || booted < 0 || wait > booted {
+		t.Error("run.sh does not wait for boot before the booted-deployment checks")
+	}
+}
+
+func lastLine(out string) string {
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	return lines[len(lines)-1]
+}
+
+// The job log is read from its end, so the failed check has to be there, after
+// short diagnostics taken while the VM is still up.
+func TestFailureReasonEndsTheLog(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed")
+	}
+	stubs := map[string]string{
+		"journalctl": `echo "journal $*"; printf '%0400d\n' 0`,
+		"bootc": `echo '{"status":{"staged":null,"booted":{"image":{"image":{"image":"ref-b"},` +
+			`"imageDigest":"sha256:b"}},"rollback":{"image":{"image":{"image":"ref-r"},"imageDigest":"sha256:r"}}}}}'`,
+		"podman": `echo sha256:local`,
+	}
+	out, code := runScript(t, stubs, `QEMU_PID=1
+vm_check booted <<'EOF'
+set -euo pipefail
+true
+test one = two
+EOF
+`)
+	if code != 1 {
+		t.Errorf("exit = %d, want 1\n%s", code, out)
+	}
+	want := "[e2e FAILED] block booted: line 3: test one = two"
+	if got := lastLine(out); got != want {
+		t.Errorf("last line = %q, want %q\n%s", got, want, out)
+	}
+	rest := out
+	for _, part := range []string{
+		"journal -b -u remora-build.service --no-pager -n 40",
+		"staged: none",
+		"booted: ref-b sha256:b",
+		"rollback: ref-r sha256:r",
+		"localhost/remora:latest: sha256:local",
+		"Stopping QEMU",
+		want,
+	} {
+		_, after, found := strings.Cut(rest, part)
+		if !found {
+			t.Fatalf("output lacks %q, or has it out of order:\n%s", part, out)
+		}
+		rest = after
+	}
+	if strings.Contains(out, strings.Repeat("0", 251)) {
+		t.Errorf("journal lines are not cut to 250 columns:\n%s", out)
+	}
+
+	// With no failed VM check, and with every diagnostic failing, the log ends
+	// with the last host step and the exit status is unchanged.
+	broken := map[string]string{"journalctl": "exit 1", "bootc": "exit 1", "podman": "exit 1", "jq": "exit 1"}
+	out, code = runScript(t, broken, "QEMU_PID=1\nstep 'Doing a host step...'\nexit 7\n")
+	if code != 7 {
+		t.Errorf("exit = %d, want 7\n%s", code, out)
+	}
+	if got, want := lastLine(out), "[e2e FAILED] during host step: Doing a host step..."; got != want {
+		t.Errorf("last line = %q, want %q\n%s", got, want, out)
+	}
+
+	out, code = runScript(t, stubs, "QEMU_PID=1\nexit 0\n")
+	if code != 0 || strings.Contains(out, "journal") || strings.Contains(out, "FAILED") {
+		t.Errorf("successful run: exit %d, output:\n%s", code, out)
 	}
 }
