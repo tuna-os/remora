@@ -1,0 +1,102 @@
+package e2e
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// The digest query answers "old" until the rebuild has run, and the image has
+// one layer that the rebuild changes.
+const noopPodman = `case "$*" in
+--version) echo "podman version 5.0.0" ;;
+"image inspect"*) l=aaaa; [ ! -e "$WORK_DIR/rebuilt" ] || l=bbbb
+    echo "[{\"Id\":\"$l\",\"History\":[{\"created_by\":\"base\"},{\"created_by\":\"RUN dnf -y install htop\"}],\"RootFS\":{\"Layers\":[\"sha256:base\",\"sha256:$l\"]}}]" ;;
+*) if [ -e "$WORK_DIR/rebuilt" ]; then echo sha256:new; else echo sha256:old; fi ;;
+esac`
+
+// Two stages, with long RUN heredocs and much output between the steps.
+const noopJournal = `pad=$(printf '%0300d' 0)
+for i in $(seq 100); do echo "noise 100% $i $pad"; done
+echo '[1/2] STEP 1/3: FROM scratch AS ctx'
+echo '[1/2] STEP 2/3: COPY build_files /build_files'
+echo '--> Using cache 1111'
+echo '[1/2] STEP 3/3: COPY system_files /system_files'
+echo '--> 2222'
+echo "[2/2] STEP 1/5: FROM quay.io/fedora/fedora-bootc@sha256:$pad"
+for i in 2 3 4 5; do
+    echo "[2/2] STEP $i/5: RUN --mount=type=bind,from=ctx,source=/,target=/ctx --mount=type=tmpfs,dst=/tmp set -eu"
+    for j in $(seq 50); do echo "heredoc $j $pad"; done
+    if [ $i = 2 ]; then echo '--> Using cache 3333'; else echo "--> 444$i"; fi
+done
+for i in $(seq 100); do echo "later $i $pad"; done`
+
+// runNoop records the context as on the first boot, applies change to it, then
+// runs the no-op check.
+func runNoop(t *testing.T, change string, env ...string) (stderr string, err error) {
+	t.Helper()
+	ctx := t.TempDir()
+	for name, body := range map[string]string{"base": "base@sha256:1\n", "system_files/etc/marker": "one\n"} {
+		path := filepath.Join(ctx, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env = append(env, inActions, "CONTEXT_DIR="+ctx, "CONTEXT_STATE="+filepath.Join(t.TempDir(), "state/context"))
+	old, oldPodman := noisyStubs["remora"], noisyStubs["podman"]
+	t.Cleanup(func() { noisyStubs["remora"], noisyStubs["podman"] = old, oldPodman })
+	noisyStubs["podman"] = noopPodman
+	noisyStubs["remora"] = `[ "$1" != build ] || : >"$WORK_DIR/rebuilt"; ` + old
+	_, stderr, err = runVerify(t, "", "record_context_state\n"+change+"\nverify_noop", env...)
+	return stderr, err
+}
+
+func TestFailedNoopCheckReportsContextAndCache(t *testing.T) {
+	stubJournal(t, noopJournal)
+	stderr, err := runNoop(t, `echo two >"$CONTEXT_DIR/system_files/etc/marker"; : >"$CONTEXT_DIR/added"`)
+	if err == nil {
+		t.Fatal("want a failure")
+	}
+	msg := annotation(t, stderr)
+	wantAll(t, msg, `test "$digest_before" = "$digest_after"`,
+		"digest before: sha256:old\ndigest after:  sha256:new\n",
+		"~ system_files/etc/marker", "sha256=", "+ added",
+		"[1/2] 2/3: COPY build_files /build_files: Using cache",
+		"[1/2] 3/3: COPY system_files /system_files: no cache",
+		"[2/2] 2/5: RUN set -eu: Using cache",
+		"[2/2] 5/5: RUN set -eu: no cache",
+		"layer 2: aaaa -> bbbb RUN dnf -y install htop")
+	block := strings.Index(msg, "--- no-op rebuild diagnostics")
+	if state := strings.Index(msg, "--- check.err"); block < 0 || state < block {
+		t.Errorf("the diagnostics must come before check.err:\n%s", msg)
+	}
+	// The job log ends with the same block, then die's line.
+	lines := strings.Split(strings.TrimSpace(stderr), "\n")
+	wantAll(t, strings.Join(lines[max(0, len(lines)-5):], "\n"), "layer 2: ", "[e2e ERROR] no-op rebuild check failed")
+}
+
+// Many changed files must not push the cache lines out of the annotation.
+func TestNoopDiagnosticsAreCapped(t *testing.T) {
+	stubJournal(t, noopJournal)
+	stderr, _ := runNoop(t, `for i in $(seq 200); do : >"$CONTEXT_DIR/added-%-$i"; done`)
+	wantAll(t, annotation(t, stderr), "more lines)", "[2/2] 5/5: RUN set -eu: no cache", "layer 2: aaaa -> bbbb")
+}
+
+func TestNoopUnchangedContextIsSaid(t *testing.T) {
+	stderr, _ := runNoop(t, "")
+	wantAll(t, annotation(t, stderr), "\ncontext unchanged\n")
+}
+
+func TestNoopDiagnosticsFailureKeepsTheReport(t *testing.T) {
+	stubJournal(t, "exit 1")
+	stderr, err := runNoop(t, `rm "$CONTEXT_STATE"`)
+	if err == nil {
+		t.Fatal("want a failure")
+	}
+	wantAll(t, annotation(t, stderr), "no-op rebuild check failed", `test "$digest_before" = "$digest_after"`,
+		"context: could not compare", "no STEP lines", "layers: could not compare")
+}

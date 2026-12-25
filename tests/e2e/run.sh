@@ -20,6 +20,9 @@ FILESYSTEM="${FILESYSTEM:-xfs}"
 SSH_PORT="${SSH_PORT:-2222}"
 SSH_TIMEOUT_SEC="${SSH_TIMEOUT_SEC:-240}"
 KEEP_WORK_DIR="${KEEP_WORK_DIR:-0}"
+# In the VM: remora's build context, and where its first-boot state is recorded.
+CONTEXT_DIR="${CONTEXT_DIR:-/etc/remora}"
+CONTEXT_STATE="${CONTEXT_STATE:-/var/lib/remora-e2e/context-state}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK_DIR="${WORK_DIR:-$(mktemp -d /var/tmp/remora-e2e.XXXXXX)}"
@@ -433,6 +436,130 @@ qemu_log_tail() {
         grep -v '^[[:space:]]*$' | tail -n 15 | cut -c 1-180 || true
 }
 
+# Prints the state of the build context and of the built image, one tab
+# separated line per item, or writes it to the file given as $1.
+context_state() {
+    vm_ssh bash -s -- "$CONTEXT_DIR" "$@" <<'EOF'
+export LC_ALL=C
+if [ -n "${2:-}" ]; then
+    mkdir -p "$(dirname "$2")" && exec >"$2" || exit 1
+fi
+find "$1" -print0 | sort -z | while IFS= read -r -d '' path; do
+    xattrs=unavailable
+    if command -v getfattr >/dev/null; then
+        xattrs=$(getfattr -h -d -m - -e hex --absolute-names "$path" 2>/dev/null |
+            grep -v -e '^#' -e '^security\.selinux=' -e '^$' | tr '\n' ' ')
+    fi
+    sum=-
+    if [ -f "$path" ] && [ ! -L "$path" ]; then
+        sum=$(sha256sum <"$path" | cut -c 1-64)
+    fi
+    stat --printf 'entry\t%n\ttype=%F\tmode=%a\towner=%u:%g\tsize=%s\tmtime=%.9Y\tlabel=%C' "$path" 2>/dev/null
+    printf '\txattrs=%s\tsha256=%s\n' "${xattrs:-none}" "$sum"
+done
+printf 'podman\t%s\n' "$(podman --version 2>&1 | head -n 1)"
+podman image inspect localhost/remora:latest | jq -r '.[0] |
+    ([.History[]? | select(.empty_layer != true) | .created_by // ""]) as $by |
+    .RootFS.Layers | to_entries[] |
+    "layer\t\(.key + 1)\t\(.value | ltrimstr("sha256:") | .[0:12])\t\($by[.key] // "" |
+        gsub("\\s+"; " ") | gsub("--mount=[^ ]+ "; "") | .[0:60])"'
+EOF
+}
+
+# Kept in the VM from the first boot, for a failed no-op check to compare with.
+record_context_state() {
+    context_state "$CONTEXT_STATE" || step "Could not record the build context's state."
+}
+
+# What differs in the build context between the states in files $1 and $2.
+# Changes beyond the mtime come first.
+context_differences() {
+    LC_ALL=C awk -F '\t' -v dir="$CONTEXT_DIR/" '
+        function name(p) { return p "/" == dir ? "." : index(p, dir) == 1 ? substr(p, length(dir) + 1) : p }
+        function brief(f) { return f ~ /^sha256=/ ? substr(f, 1, 19) : f }
+        FILENAME == ARGV[1] {
+            if ($1 == "entry") { old[$2] = $0; order[++olds] = $2 }
+            if ($1 == "podman") version = $2
+            next
+        }
+        $1 == "podman" && $2 != version { first[++a] = "~ " version " -> " $2 }
+        $1 != "entry" { next }
+        { news++ }
+        !($2 in old) { first[++a] = "+ " name($2) " " $3 " " $4 " " $6; next }
+        {
+            seen[$2] = 1
+            if (old[$2] == $0) next
+            split(old[$2], was, "\t")
+            line = "~ " name($2); content = 0
+            for (i = 3; i <= NF; i++) if ($i != was[i]) {
+                line = line " " brief(was[i]) " -> " brief($i)
+                if ($i !~ /^mtime=/) content = 1
+            }
+            if (content) first[++a] = line; else last[++b] = line
+        }
+        END {
+            if (!olds || !news) { print "context: could not compare, a state is missing"; exit }
+            for (i = 1; i <= olds; i++) if (!(order[i] in seen)) first[++a] = "- " name(order[i])
+            if (!a && !b) print "context unchanged"
+            for (i = 1; i <= a; i++) print first[i]
+            for (i = 1; i <= b; i++) print last[i]
+        }' "$1" "$2"
+}
+
+# The image layers that differ between the states in files $1 and $2.
+layer_differences() {
+    LC_ALL=C awk -F '\t' '
+        $1 != "layer" { next }
+        FILENAME == ARGV[1] { old[$2] = $3; olds++; next }
+        { news++; seen[$2] = 1 }
+        old[$2] != $3 { out[++n] = "layer " $2 ": " ($2 in old ? old[$2] : "none") " -> " $3 " " $4 }
+        END {
+            if (!olds || !news) { print "layers: could not compare, a state is missing"; exit }
+            for (i = 1; i <= olds; i++) if (!(i in seen)) out[++n] = "layer " i ": " old[i] " -> none"
+            if (!n) print "layers unchanged"
+            for (i = 1; i <= n; i++) print out[i]
+        }' "$1" "$2"
+}
+
+# Each build step of this boot, and whether podman took it from its cache.
+build_cache_steps() {
+    vm_ssh journalctl --no-pager -a -o cat -b 0 -u remora-build.service </dev/null 2>/dev/null |
+        grep -avE "$KEY_MATERIAL" |
+        LC_ALL=C awk '
+            function flush() { if (step != "") print step ": " (cached ? "Using cache" : "no cache"); step = "" }
+            { sub(/\r$/, "") }
+            /^(\[[0-9]+\/[0-9]+\] )?STEP [0-9]+(\/[0-9]+)?: / {
+                flush()
+                if (steps++ && $0 ~ /^(\[1\/[0-9]+\] )?STEP 1[\/:]/) print "--- next build"
+                sub(/STEP /, ""); gsub(/--mount=[^ ]+ +/, "")
+                step = substr($0, 1, 48); cached = 0
+                next
+            }
+            /^--> Using cache/ { cached = 1 }
+            END { flush(); if (!steps) print "no STEP lines in remora-build.service" }'
+}
+
+# Prints the lines on stdin that fit in $1 bytes as annotate escapes them.
+capped() {
+    LC_ALL=C awk -v max="$1" '
+        { line = $0; size += length($0) + 2 * gsub(/%/, "%", line) + 3 }
+        size > max { more++; next }
+        { print }
+        END { if (more) print "(" more " more lines)" }'
+}
+
+# Why an unchanged rebuild may have changed the digest. $1 and $2 are the
+# digests. The caps leave room for every part in the annotation.
+noop_block() {
+    local was="$WORK_DIR/context.recorded" now="$WORK_DIR/context.now"
+    vm_ssh cat "$CONTEXT_STATE" </dev/null >"$was" 2>/dev/null
+    context_state </dev/null >"$now" 2>/dev/null
+    printf -- '--- no-op rebuild diagnostics\ndigest before: %s\ndigest after:  %s\n' "$1" "$2"
+    context_differences "$was" "$now" | capped 1000
+    build_cache_steps | capped 1300
+    layer_differences "$was" "$now" | capped 500
+}
+
 # Reports a failed check: the failed command, the VM's state, then the command
 # again and a short summary.
 check_failed() {
@@ -443,18 +570,25 @@ check_failed() {
     echo "--- $label: failed command" >&2
     tail -n 8 "$WORK_DIR/check.err" >&2
     vm_summary >&2 || true
-    local build_error
+    local build_error noop="" digests
     build_error=$(build_error_block)
-    # The failed command and the build error come first, so that truncation
-    # cannot drop them.
+    # shellcheck disable=SC2016 # the failed command as the VM printed it
+    if grep -qF 'test "$digest_before" = "$digest_after"' "$WORK_DIR/check.err"; then
+        digests=$(sed -n 's/^no-op digests: //p' "$WORK_DIR/check.err")
+        noop=$(noop_block "${digests% *}" "${digests#* }" | grep -avE "$KEY_MATERIAL") || true
+    fi
+    # The failed command, the no-op diagnostics and the build error come first,
+    # so that truncation cannot drop them.
     annotate "$label failed
 $(sed -n '/^check failed: line /,$p' "$WORK_DIR/check.err" | head -c 300)
-${build_error:+$build_error
+${noop:+$noop
+}${build_error:+$build_error
 }--- check.err
 $(tail -n 4 "$WORK_DIR/check.err" | cut -c 1-150)
 --- VM state
 $(vm_annotation_state)"
     [ -z "$build_error" ] || printf '%s\n' "$build_error" >&2
+    [ -z "$noop" ] || printf '%s\n' "$noop" >&2
     die "$label failed"
 }
 
@@ -519,6 +653,26 @@ grep -q 'localhost/remora:latest' <<<"$status_out"
 EOF
 }
 
+verify_noop() {
+    vm_check "no-op rebuild check" previous-boot "$CONTEXT_DIR" <<'EOF'
+context="$1"
+base_before=$(cat "$context/base")
+digest_before=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
+
+remora build
+
+base_after=$(cat "$context/base")
+digest_after=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
+echo "no-op digests: $digest_before $digest_after" >&2
+if [ "$base_before" = "$base_after" ]; then
+    test "$digest_before" = "$digest_after"
+    bootc status --json | jq -e '.status.staged == null' >/dev/null
+else
+    echo "Upstream base moved mid-run ($base_before -> $base_after); skipping no-op digest equality check"
+fi
+EOF
+}
+
 run_vm_tests() {
     local boot_id_1 boot_id_2
 
@@ -580,6 +734,7 @@ EOF
     local staged_digest
     staged_digest=$(verify_staged "$TEST_PKG")
     step "Staged deployment digest: $staged_digest"
+    record_context_state
 
     step "Rebooting VM into layered remora image..."
     vm_ssh "systemctl reboot" || true
@@ -592,21 +747,7 @@ EOF
     verify_booted "$TEST_PKG" "$staged_digest"
 
     step "Verifying no-op rebuild invariant on booted host..."
-    vm_check "no-op rebuild check" previous-boot <<'EOF'
-base_before=$(cat /etc/remora/base)
-digest_before=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
-
-remora build
-
-base_after=$(cat /etc/remora/base)
-digest_after=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
-if [ "$base_before" = "$base_after" ]; then
-    test "$digest_before" = "$digest_after"
-    bootc status --json | jq -e '.status.staged == null' >/dev/null
-else
-    echo "Upstream base moved mid-run ($base_before -> $base_after); skipping no-op digest equality check"
-fi
-EOF
+    verify_noop
 
     step "Verifying remora enable / disable timer lifecycle..."
     vm_check "timer lifecycle check" previous-boot <<'EOF'
