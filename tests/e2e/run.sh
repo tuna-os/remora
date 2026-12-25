@@ -275,6 +275,11 @@ wait_for_ssh() {
 
     echo "=== QEMU serial log tail ===" >&2
     tail -n 100 "$WORK_DIR/qemu.log" >&2 || true
+    # A VM that did not reboot still answers, so report its state too.
+    if vm_ssh true 2>/dev/null; then
+        vm_diagnostics >&2 || echo "could not collect VM diagnostics" >&2
+        vm_summary >&2 || true
+    fi
     die "timed out waiting for $label after ${SSH_TIMEOUT_SEC}s"
 }
 
@@ -334,11 +339,25 @@ check_failed() {
     die "$label failed"
 }
 
-# Prints the staged image digest on stdout; diagnostics go to stderr.
-verify_staged() {
-    vm_ssh bash -s -- "$1" 2>"$WORK_DIR/check.err" <<'EOF' || check_failed "staged deployment verification"
+# Runs the script on stdin in the VM. The arguments after the label and the
+# diagnostics mode ("previous-boot" or "") are the script's. Its stderr is held
+# back until it ends; a failure reports the failed command and the VM's state.
+vm_check() {
+    local label="$1" mode="$2"
+    shift 2
+    {
+        cat <<'EOF'
 set -Eeuo pipefail
 trap 'echo "check failed: line $LINENO: $BASH_COMMAND" >&2' ERR
+EOF
+        cat
+    } | vm_ssh bash -s -- "$@" 2>"$WORK_DIR/check.err" || check_failed "$label" "$mode"
+    cat "$WORK_DIR/check.err" >&2
+}
+
+# Prints the staged image digest on stdout; diagnostics go to stderr.
+verify_staged() {
+    vm_check "staged deployment verification" "" "$1" <<'EOF'
 pkg="$1"
 # Capture first: under pipefail, grep -q exiting early can kill remora with SIGPIPE.
 list_out=$(remora list)
@@ -360,9 +379,7 @@ EOF
 }
 
 verify_booted() {
-    vm_ssh bash -s -- "$1" "$2" 2>"$WORK_DIR/check.err" <<'EOF' || check_failed "booted deployment verification" previous-boot
-set -Eeuo pipefail
-trap 'echo "check failed: line $LINENO: $BASH_COMMAND" >&2' ERR
+    vm_check "booted deployment verification" previous-boot "$1" "$2" <<'EOF'
 pkg="$1"
 expected_digest="$2"
 
@@ -390,11 +407,10 @@ run_vm_tests() {
     boot_id_1=$(cat "$WORK_DIR/last_boot_id")
 
     step "Checking remora binary baked into the image..."
-    vm_ssh "remora --help >/dev/null"
+    vm_check "remora binary check" "" <<<"remora --help >/dev/null"
 
     step "Pre-pulling base image inside VM (with retries)..."
-    vm_ssh bash -s -- "$BASE_IMAGE" <<'EOF'
-set -euo pipefail
+    vm_check "base image pre-pull" "" "$BASE_IMAGE" <<'EOF'
 base="$1"
 for i in 1 2 3; do
     podman pull "$base" && exit 0
@@ -404,8 +420,7 @@ done
 EOF
 
     step "Initializing /etc/remora and staging overlay + build script..."
-    vm_ssh bash -s -- "$BASE_IMAGE" <<'EOF'
-set -euo pipefail
+    vm_check "remora setup" "" "$BASE_IMAGE" <<'EOF'
 base="$1"
 mkdir -p /etc/remora
 cat > /etc/remora/remora.yaml <<YAML
@@ -423,6 +438,10 @@ test -f /etc/systemd/system/remora-build.timer
 mkdir -p /etc/remora/system_files/etc/ssh/sshd_config.d
 printf 'PermitRootLogin prohibit-password\n' > /etc/remora/system_files/etc/ssh/sshd_config.d/90-e2e.conf
 printf 'remora-e2e-overlay-ok\n' > /etc/remora/system_files/etc/remora-e2e-marker
+# The layered image is built from the registry base, which has no remora. The
+# booted checks and the build units run it, so the overlay carries it over.
+mkdir -p /etc/remora/system_files/usr/bin
+cp /usr/bin/remora /etc/remora/system_files/usr/bin/remora
 
 mkdir -p /etc/remora/build_files
 cat > /etc/remora/build_files/10-e2e.sh <<'SCRIPT'
@@ -436,10 +455,7 @@ chmod 0755 /etc/remora/build_files/10-e2e.sh
 EOF
 
     step "Running remora install $TEST_PKG (build + bootc switch)..."
-    if ! vm_ssh "remora install $TEST_PKG"; then
-        vm_ssh "journalctl -u remora-build.service --no-pager || true; cat /etc/remora/Containerfile || true" >&2 || true
-        die "remora install $TEST_PKG failed"
-    fi
+    vm_check "remora install $TEST_PKG" "" <<<"remora install $TEST_PKG"
 
     step "Verifying staged deployment before reboot..."
     local staged_digest
@@ -457,8 +473,7 @@ EOF
     verify_booted "$TEST_PKG" "$staged_digest"
 
     step "Verifying no-op rebuild invariant on booted host..."
-    vm_ssh bash <<'EOF'
-set -euo pipefail
+    vm_check "no-op rebuild check" previous-boot <<'EOF'
 base_before=$(cat /etc/remora/base)
 digest_before=$(podman inspect --format '{{.Digest}}' localhost/remora:latest)
 
@@ -475,8 +490,7 @@ fi
 EOF
 
     step "Verifying remora enable / disable timer lifecycle..."
-    vm_ssh bash <<'EOF'
-set -euo pipefail
+    vm_check "timer lifecycle check" previous-boot <<'EOF'
 remora enable
 test "$(systemctl is-enabled remora-build.timer)" = "enabled"
 remora disable

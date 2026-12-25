@@ -387,6 +387,7 @@ the package layer, fixing a build script reuses the cached package layer.
   ```bash
   sudo systemctl mask --now boot.automount
   sudo systemctl start boot.mount
+  sudo mount -o remount,rw /boot
   sudo remora apply
   ```
   Then reboot. The mask lives in `/etc`, so later deployments keep it. Once you
