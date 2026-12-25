@@ -3,8 +3,10 @@ package manifest
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHoldPathMapping(t *testing.T) {
@@ -285,6 +287,54 @@ func TestInputsDigestTracksBuildInputsOnly(t *testing.T) {
 	if d5 == d4 {
 		t.Error("InputsDigest did not change after adding system_files overlay")
 	}
+}
+
+// LoadHold must fail closed: whatever is on disk, it returns either an error and
+// no record, or a record that satisfies the hold contract.
+func FuzzLoadHold(f *testing.F) {
+	f.Add(`{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:abc","base":"quay.io/x@sha256:def","manifest_digest":"sha256:123"}`)
+	f.Add(`{"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:abc"}`)
+	f.Add(`{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"notadigest"}`)
+	f.Add(`{"format":1,"created":"yesterday","derived_digest":"sha256:abc"}`)
+	f.Add(`{"format":1,"created":"2026-10-27T00:00:00Z","derived_digest":"sha256:abc","base":"a b"}`)
+
+	// Spelled out here rather than reusing validDigest, so that weakening the
+	// validator cannot also weaken this check.
+	digest := regexp.MustCompile(`^[^: \t\r\n]+:[^ \t\r\n]+$`)
+
+	f.Fuzz(func(t *testing.T, content string) {
+		dir := t.TempDir()
+		writeRawHold(t, dir, content)
+
+		rec, err := LoadHold(dir)
+		if err != nil {
+			if rec != nil {
+				t.Fatalf("LoadHold(%q) = %+v with error %v, want nil record", content, rec, err)
+			}
+			return
+		}
+		if rec == nil {
+			t.Fatalf("LoadHold(%q) = nil, nil for an existing record", content)
+		}
+		if err := validateHoldRecord(HoldPath(dir), rec); err != nil {
+			t.Fatalf("LoadHold(%q) returned an invalid record: %v", content, err)
+		}
+		if rec.Format != HoldFormat {
+			t.Errorf("LoadHold(%q) accepted format %d", content, rec.Format)
+		}
+		if !digest.MatchString(rec.DerivedDigest) {
+			t.Errorf("LoadHold(%q) accepted derived_digest %q", content, rec.DerivedDigest)
+		}
+		if _, err := time.Parse(time.RFC3339, rec.Created); err != nil {
+			t.Errorf("LoadHold(%q) accepted created %q", content, rec.Created)
+		}
+		if strings.ContainsAny(rec.Base, " \t\r\n") {
+			t.Errorf("LoadHold(%q) accepted base %q", content, rec.Base)
+		}
+		if rec.ManifestDigest != "" && !digest.MatchString(rec.ManifestDigest) {
+			t.Errorf("LoadHold(%q) accepted manifest_digest %q", content, rec.ManifestDigest)
+		}
+	})
 }
 
 func writeRawHold(t *testing.T, dir, content string) {
