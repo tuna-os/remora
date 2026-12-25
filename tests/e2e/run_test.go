@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -54,6 +55,52 @@ func TestQuietGrepPipe(t *testing.T) {
 	} {
 		if got := quietGrepPipe.MatchString(line); got != want {
 			t.Errorf("match %q = %v, want %v", line, got, want)
+		}
+	}
+}
+
+// A failed check in the staged-deployment block used to end the run with no
+// output at all, which left a CI failure with nothing to go on.
+func TestStagedVerificationReportsFailedCheck(t *testing.T) {
+	script, err := os.ReadFile("run.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, found := strings.Cut(string(script), `staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'`+"\n")
+	block, _, closed := strings.Cut(rest, "\nEOF\n")
+	if !found || !closed {
+		t.Fatal("run.sh: staged verification block not found")
+	}
+
+	// The built image and the staged deployment disagree on the digest.
+	bin := t.TempDir()
+	for name, body := range map[string]string{
+		"remora": `if [ "$1" = list ]; then echo htop; else echo localhost/remora:latest; fi`,
+		"podman": `echo sha256:built`,
+		"bootc":  `echo '{"status":"stub-bootc-status"}'`,
+		"jq":     `input=$(cat); if [ "$1" = -r ]; then echo sha256:staged; fi`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cmd := exec.Command("bash", "-s", "--", "htop")
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Stdin = strings.NewReader(block)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("verification passed although the digests differ")
+	}
+	for _, want := range []string{
+		`test "$local_digest" = "$staged_digest"`,
+		"sha256:built",
+		"sha256:staged",
+		"stub-bootc-status",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr does not mention %q:\n%s", want, stderr.String())
 		}
 	}
 }

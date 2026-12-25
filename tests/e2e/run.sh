@@ -337,6 +337,13 @@ EOF
     staged_digest=$(vm_ssh bash -s -- "$TEST_PKG" <<'EOF'
 set -euo pipefail
 pkg="$1"
+# Every check below is silent, so say which one failed and what it saw.
+report() {
+    echo "staged verification failed: $1" >&2
+    echo "local digest: ${local_digest:-unset}, staged digest: ${staged_digest:-unset}" >&2
+    bootc status --json >&2 || true
+}
+trap 'report "$BASH_COMMAND"' ERR
 # Capture first: under pipefail, grep -q exiting early can kill remora with SIGPIPE.
 list_out=$(remora list)
 grep -qx "$pkg" <<<"$list_out"
