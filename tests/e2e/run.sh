@@ -53,6 +53,8 @@ bootc status --json | jq -r '.status as $s | ("staged", "booted", "rollback")
     | "\(.): \($s[.].image.image.image // "none") \($s[.].image.imageDigest // "")"' | cut -c1-250
 echo "localhost/remora:latest: $(podman inspect --format '{{.Digest}}' localhost/remora:latest)"
 EOF
+    # A staged deployment is applied at shutdown, so this is the previous boot.
+    vm_ssh "journalctl -b -1 -u ostree-finalize-staged.service --no-pager -n 20 | cut -c1-250" >&2 || true
 }
 
 cleanup() {
@@ -156,6 +158,9 @@ RUN chmod 0755 /usr/bin/remora && systemctl enable sshd && \\
     mkdir -p /etc/ssh/sshd_config.d && \\
     printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/90-e2e.conf && \\
     systemctl mask bootc-fetch-apply-updates.timer
+# Keep the journal across the reboot, for diagnostics of a failed run.
+RUN mkdir -p /etc/systemd/journald.conf.d && \\
+    printf '[Journal]\nStorage=persistent\n' > /etc/systemd/journald.conf.d/90-e2e.conf
 EOF
     sudo podman build --quiet -t "$INSTALL_IMAGE" -f "$cf" "$WORK_DIR"
 }

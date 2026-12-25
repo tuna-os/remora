@@ -267,6 +267,8 @@ EOF
 		"booted: ref-b sha256:b",
 		"rollback: ref-r sha256:r",
 		"localhost/remora:latest: sha256:local",
+		// Why a deployment staged before the reboot was not applied.
+		"journal -b -1 -u ostree-finalize-staged.service --no-pager -n 20",
 		"Stopping QEMU",
 		want,
 	} {

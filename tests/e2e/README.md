@@ -13,7 +13,7 @@
 6. Runs `remora build` again with unchanged inputs and verifies the local image digest is unchanged and `bootc status` shows no staged deployment (the no-op rebuild invariant). The check is skipped if the upstream base image moved mid-run.
 7. Exercises `remora enable` and `remora disable` against `remora-build.timer`.
 
-On failure the log ends with the failed check (or the last host step), after the service journal tail and a short deployment summary.
+On failure the log ends with the failed check (or the last host step), after the service journal tail, a short deployment summary and the previous boot's `ostree-finalize-staged.service` journal.
 
 ## Prerequisites
 
