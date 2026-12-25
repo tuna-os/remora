@@ -247,16 +247,14 @@ cat "$WORK_DIR/Containerfile.e2e-base"
 	t.Errorf("exit %d, no RUN instruction masks boot.automount:\n%s", code, out)
 }
 
-// The layered image is built from the upstream base, which has no remora, so a
-// binary in the installed image's /usr is gone after the reboot. It has to go
-// to the documented machine-local path, which a rebase keeps.
-func TestBaseImageInstallsRemoraWhereARebaseKeepsIt(t *testing.T) {
+// The first boot runs remora from the documented install path.
+func TestBaseImageInstallsRemora(t *testing.T) {
 	out, code := runScript(t, map[string]string{"sudo": `:`}, `pull_with_retries() { :; }
 prepare_base_image
 cat "$WORK_DIR/Containerfile.e2e-base"
 `)
 	for _, want := range []string{
-		// /usr/local links into /var, where the target may not exist yet.
+		// /usr/local may link into /var, where the target may not exist yet.
 		`mkdir -p "$(readlink -m /usr/local/bin)"`,
 		"install -m 0755 /tmp/remora /usr/local/bin/remora",
 	} {
@@ -266,6 +264,17 @@ cat "$WORK_DIR/Containerfile.e2e-base"
 	}
 	if strings.Contains(out, "/usr/bin/remora") {
 		t.Errorf("Containerfile puts remora in the image's /usr:\n%s", out)
+	}
+}
+
+// /usr/local is part of a bootc image, and the layered image is built from the
+// upstream base, which has no remora. The overlay has to carry the binary, or
+// remora-build.service cannot run it after the reboot.
+func TestOverlayCarriesRemoraIntoLayeredImage(t *testing.T) {
+	block := heredoc(t, `vm_check init "$BASE_IMAGE" <<'EOF'`, "EOF\n")
+	want := "install -D -m 0755 /usr/local/bin/remora /etc/remora/system_files/usr/local/bin/remora\n"
+	if !strings.Contains(block, want) {
+		t.Errorf("init block lacks %q:\n%s", want, block)
 	}
 }
 

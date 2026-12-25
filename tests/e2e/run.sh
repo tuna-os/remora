@@ -156,8 +156,8 @@ prepare_base_image() {
     cat > "$cf" <<EOF
 FROM $BASE_IMAGE
 COPY remora /tmp/remora
-# The layered image is built from $BASE_IMAGE, which has no remora. /usr/local
-# is machine-local, so the binary survives the rebase there.
+# The documented install path. It is part of the image, so the init step also
+# puts the binary in the overlay of the layered image.
 RUN mkdir -p "\$(readlink -m /usr/local/bin)" && \\
     install -m 0755 /tmp/remora /usr/local/bin/remora && rm /tmp/remora
 # systemd-gpt-auto-generator can automount the ESP over /boot, and its idle
@@ -393,6 +393,8 @@ test -f /etc/systemd/system/remora-build.timer
 mkdir -p /etc/remora/system_files/etc/ssh/sshd_config.d
 printf 'PermitRootLogin prohibit-password\n' > /etc/remora/system_files/etc/ssh/sshd_config.d/90-e2e.conf
 printf 'remora-e2e-overlay-ok\n' > /etc/remora/system_files/etc/remora-e2e-marker
+# The layered image is built from the upstream base, which has no remora.
+install -D -m 0755 /usr/local/bin/remora /etc/remora/system_files/usr/local/bin/remora
 
 mkdir -p /etc/remora/build_files
 cat > /etc/remora/build_files/10-e2e.sh <<'SCRIPT'
