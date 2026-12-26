@@ -41,7 +41,7 @@ and runs in three phases:
 1. **`ExecStartPre=-remora --dir /etc/remora upgrade --no-build`** — Checks
    the registry with `skopeo` for a newer digest of your base image, refreshes
    `/etc/remora/base`, and regenerates `Containerfile` (and `remora.lock.yaml`
-   on `dnf` bases). Because the unit prefixes this step with `-`, a transient
+   on `dnf` and `apt` bases). Because the unit prefixes this step with `-`, a transient
    registry error logs a warning and continues building against the existing
    pin rather than aborting.
 2. **`podman build`** — Builds the generated `Containerfile` in deterministic
@@ -209,7 +209,9 @@ sudo remora apply
 On `dnf` bases, `remora` attempts best-effort lockfile resolution before
 building by running `dnf5 manifest new --use-system --refresh` inside a
 container started from the base image (caching metadata in
-`/var/cache/remora/libdnf5`).
+`/var/cache/remora/libdnf5`). On `apt` bases it resolves with an `apt-get -s`
+simulation instead, with the same automatic fallback; the specifics below are
+for `dnf`.
 
 **Key behaviors to know:**
 - **Fallback is automatic:** If `dnf5-plugin-manifest` is absent or
@@ -440,9 +442,10 @@ Things to check:
    `ExecStartPre` runs `remora upgrade --no-build` with `-`, an offline error
    is non-fatal and the service rebuilds the old pin (producing the same
    digest). Look for `skopeo inspect` errors near the top of the service log.
-3. **Non-`dnf` package manager cache hit:** Package managers without a lockfile
-   resolver (`zypper`, `pacman`, `apt`, `portage`, `apk`) key podman's package
-   layer on the literal `RUN` command string. If the base pin did not move,
+3. **Package layer cache hit without a lockfile:** Package managers without a
+   lockfile resolver (`zypper`, `pacman`, `portage`, `apk`), and `dnf` or `apt`
+   builds where resolution was skipped or failed, key podman's package layer on
+   the literal `RUN` command string. If the base pin did not move,
    podman reuses the cached package layer even when repo packages updated.
    Force a fresh package transaction manually when needed:
    ```bash
