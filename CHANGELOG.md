@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.5.0](https://github.com/tuna-os/remora/compare/v0.4.8...v0.5.0) (2026-12-26)
+
+
+### Features
+
+* add apt lockfile resolver and CI build verification ([#267](https://github.com/tuna-os/remora/issues/267)) ([c0aed79](https://github.com/tuna-os/remora/commit/c0aed79874fce8ad241a397a6517f4cc7c07bcfa))
+* add nix section to bake Nix packages into the derived image ([#225](https://github.com/tuna-os/remora/issues/225)) ([49d5bd6](https://github.com/tuna-os/remora/commit/49d5bd6570c27a9dac268bc1330da835d9bac336))
+* name failing phases in errors and add --verbose slog diagnostics ([#252](https://github.com/tuna-os/remora/issues/252)) ([13cd58b](https://github.com/tuna-os/remora/commit/13cd58bb430f7c288e354d552b3dd02b25b31cf1))
+* **nix:** add --nix form to remora install and remove ([#248](https://github.com/tuna-os/remora/issues/248)) ([87ef2c6](https://github.com/tuna-os/remora/commit/87ef2c69fe26f671fe1d49cead35cf72800875a4))
+* **nix:** add nix.inputs flake inputs with &lt;input&gt;#attr packages and up… ([#258](https://github.com/tuna-os/remora/issues/258)) ([4ad75d1](https://github.com/tuna-os/remora/commit/4ad75d1d645b3ecf3dcdbdc6fb4d92b158c80b63)), refs [#222](https://github.com/tuna-os/remora/issues/222)
+* **nix:** re-pin nixpkgs on `remora upgrade` with nix.branch ([#247](https://github.com/tuna-os/remora/issues/247)) ([d9a99fa](https://github.com/tuna-os/remora/commit/d9a99fa7e2f1092e45ad39d528a5d91623f4e4b9)), refs [#222](https://github.com/tuna-os/remora/issues/222)
+* persist rejected-digest rollback hold across rebuilds ([#273](https://github.com/tuna-os/remora/issues/273)) ([f2334f8](https://github.com/tuna-os/remora/commit/f2334f84655f7867bd6db9a8dd08237841c52524))
+
+
+### Bug Fixes
+
+* **apply:** don't stage a rebuild that only rewrites the image manifest ([#298](https://github.com/tuna-os/remora/issues/298)) ([536bfe2](https://github.com/tuna-os/remora/commit/536bfe237dd07994f06962ece30133fe9c7e601e))
+* **buildplan:** report a rollback hold that could not be restored ([#296](https://github.com/tuna-os/remora/issues/296)) ([223295b](https://github.com/tuna-os/remora/commit/223295bbb38b71ab7dfef5ad1ed85dee129a71f2))
+* **ci:** compare image ID, not manifest digest, on no-op rebuild ([#307](https://github.com/tuna-os/remora/issues/307)) ([81a94da](https://github.com/tuna-os/remora/commit/81a94da6f2b29035d5d48a3f39bcc4bc1b4a43bf)), refs [#302](https://github.com/tuna-os/remora/issues/302)
+* **cli:** scope --apply/--soft-reboot help text to apply ([#277](https://github.com/tuna-os/remora/issues/277)) ([438eb72](https://github.com/tuna-os/remora/commit/438eb72942c864e690c830f8ef0a62737b878289))
+* **e2e:** accept the digest-pinned image reference in the deployment checks ([223295b](https://github.com/tuna-os/remora/commit/223295bbb38b71ab7dfef5ad1ed85dee129a71f2))
+* **e2e:** install remora at /usr/local/bin so it survives the rebase ([93cde77](https://github.com/tuna-os/remora/commit/93cde77a4269445ee0d025f82c0e26314520765e))
+* **e2e:** mask boot.automount so staged finalization can remount /boot ([223295b](https://github.com/tuna-os/remora/commit/223295bbb38b71ab7dfef5ad1ed85dee129a71f2))
+* **e2e:** report the image build's own error when a VM check fails ([536bfe2](https://github.com/tuna-os/remora/commit/536bfe237dd07994f06962ece30133fe9c7e601e))
+* pin GoReleaser to an exact release and verify its signature ([#255](https://github.com/tuna-os/remora/issues/255)) ([7b95eb4](https://github.com/tuna-os/remora/commit/7b95eb48c09bbd4d11350a6cc7d7e265ad034fc2))
+* reject option arguments in remora install ([#271](https://github.com/tuna-os/remora/issues/271)) ([6605c59](https://github.com/tuna-os/remora/commit/6605c5996d31a16b54c35a2278a7c01d0b553e53)), refs [#184](https://github.com/tuna-os/remora/issues/184)
+* reject option-like manifest packages ([#283](https://github.com/tuna-os/remora/issues/283)) ([33574ce](https://github.com/tuna-os/remora/commit/33574ceb132058b7f6d31f8986474171f8bf76e1))
+* **security:** attest release binaries and checksums.txt ([#264](https://github.com/tuna-os/remora/issues/264)) ([bfafb36](https://github.com/tuna-os/remora/commit/bfafb36e0eaa366e19dda2e5a2a4079cb994dd6a))
+* **security:** leave the units of another state directory alone ([#272](https://github.com/tuna-os/remora/issues/272)) ([374666a](https://github.com/tuna-os/remora/commit/374666a80a280b95cc39b56e17e2e4fc9eb064fe)), refs [#193](https://github.com/tuna-os/remora/issues/193)
+* verify executable path ownership before writing systemd units ([#270](https://github.com/tuna-os/remora/issues/270)) ([bc9fe30](https://github.com/tuna-os/remora/commit/bc9fe30c5964666886b1a250e64b3f428e31155a))
+
+
+### Documentation
+
+* add Hive coexistence guidance for non-Hive agents ([#226](https://github.com/tuna-os/remora/issues/226)) ([29293b1](https://github.com/tuna-os/remora/commit/29293b1404e2cf3676c544aa794dfd91a8bc3b0d))
+* add proposal 0002 for Nix packages (store placement, Icefish, flak… ([#256](https://github.com/tuna-os/remora/issues/256)) ([71d995d](https://github.com/tuna-os/remora/commit/71d995d980bc22e276495c5f4bb70c68aa6171a3)), refs [#222](https://github.com/tuna-os/remora/issues/222)
+* add troubleshooting guide for build failures ([#269](https://github.com/tuna-os/remora/issues/269)) ([2cdea22](https://github.com/tuna-os/remora/commit/2cdea22bea540d956ece3356f7cfddc17a8a94fc))
+* **agents:** coverage is uploaded but rejected, not missing ([#214](https://github.com/tuna-os/remora/issues/214)) ([e81eadc](https://github.com/tuna-os/remora/commit/e81eadc873b2132012b505dbb5b8c8a5abc5c7f1))
+* align e2e README with run.sh ([#288](https://github.com/tuna-os/remora/issues/288)) ([6139c17](https://github.com/tuna-os/remora/commit/6139c171db4610e784fc0a9e67eafe4938227ac3)), refs [#287](https://github.com/tuna-os/remora/issues/287)
+* document high-level architecture for contributors ([#261](https://github.com/tuna-os/remora/issues/261)) ([68d4dd2](https://github.com/tuna-os/remora/commit/68d4dd29ca5e9eff971204b675f29a8739256a70))
+* document remora.lock.yaml schema and resolution behavior ([#275](https://github.com/tuna-os/remora/issues/275)) ([fc58540](https://github.com/tuna-os/remora/commit/fc585406fecda3e36a5fb40dc3ad3011ccf2d43e))
+* list apt as a lockfile resolver and describe the LocalDigests chec… ([#305](https://github.com/tuna-os/remora/issues/305)) ([549bf8c](https://github.com/tuna-os/remora/commit/549bf8cdfbf577092a3d0fd0bbee10eca84c564b)), refs [#304](https://github.com/tuna-os/remora/issues/304)
+* lock Phase 1 scope to experimental sysext backend ([#276](https://github.com/tuna-os/remora/issues/276)) ([05ec542](https://github.com/tuna-os/remora/commit/05ec542aa2b634d8ac5e32242ac3c62757f199d5))
+* **migration:** say that init arms the uupd hook before the manifest is written ([#221](https://github.com/tuna-os/remora/issues/221)) ([6842ebf](https://github.com/tuna-os/remora/commit/6842ebf6482d5592ba7a693d00cb642755e1a531))
+* **nix:** mark proposal 0002 as shipped ([#260](https://github.com/tuna-os/remora/issues/260)) ([11f06e2](https://github.com/tuna-os/remora/commit/11f06e2f8ec91f950ab5b7a4d3cdf6637ef67f3b)), refs [#222](https://github.com/tuna-os/remora/issues/222)
+* **proposals:** point Proposal 0001 target link to tuna-os/tromso ([#259](https://github.com/tuna-os/remora/issues/259)) ([096195a](https://github.com/tuna-os/remora/commit/096195a45bb6364f2aa68456ef2546d5f8d1fd64))
+* **roadmap:** name v0.4.8 as the latest release ([#215](https://github.com/tuna-os/remora/issues/215)) ([222199c](https://github.com/tuna-os/remora/commit/222199c32d7c286c20b583282dece9ee28de1f93))
+* **roadmap:** record Q4 adoption tracking decision ([#265](https://github.com/tuna-os/remora/issues/265)) ([709cd23](https://github.com/tuna-os/remora/commit/709cd236759921b2e5f53cd0c62831746f9b5a2d))
+* **roadmap:** relabel quarters now that 2026 Q4 is current ([#218](https://github.com/tuna-os/remora/issues/218)) ([d53afbe](https://github.com/tuna-os/remora/commit/d53afbe82091a832c91ac9915d175e9d68316e44))
+* **runbooks:** add adoption snapshot runbook and record first snapshot ([#266](https://github.com/tuna-os/remora/issues/266)) ([f0200ff](https://github.com/tuna-os/remora/commit/f0200ff3e9263986bc733f2851f6b0f85a40cef8)), refs [#110](https://github.com/tuna-os/remora/issues/110)
+* troubleshoot staged updates lost at shutdown by boot.automount ([#300](https://github.com/tuna-os/remora/issues/300)) ([6061885](https://github.com/tuna-os/remora/commit/6061885ee6a35af2c47ed3ec1c8aea16cbf00119)), refs [#299](https://github.com/tuna-os/remora/issues/299)
+
 ## [0.4.8](https://github.com/tuna-os/remora/compare/v0.4.7...v0.4.8) (2026-12-01)
 
 
