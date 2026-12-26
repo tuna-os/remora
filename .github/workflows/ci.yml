@@ -137,7 +137,7 @@ jobs:
           sudo rm -f /dev/shm/libpod_lock /dev/shm/libpod_rootless_lock_* || true
           podman --version
           skopeo --version
-      - name: Build and verify no-op rebuild digest stability
+      - name: Build and verify no-op rebuild image stability
         run: |
           set -euo pipefail
           go build -o remora ./cmd/remora
@@ -160,17 +160,23 @@ jobs:
           # state scrubbing, and `bootc container lint`.
           sudo podman build --timestamp 0 -t localhost/remora-ci:latest "$D"
           digest1=$(sudo podman inspect --format '{{.Digest}}' localhost/remora-ci:latest)
+          id1=$(sudo podman image inspect --format '{{.Id}}' localhost/remora-ci:latest)
           test -n "$digest1"
           sudo podman run --rm --entrypoint "" localhost/remora-ci:latest rpm -q htop
 
-          # Rebuild with unchanged inputs: digest must stay identical so
+          # Rebuild with unchanged inputs: the image ID must stay identical so
           # `remora apply` treats it as a no-op.
           sudo ./remora generate --dir "$D"
           sudo podman build --timestamp 0 -t localhost/remora-ci:latest "$D"
           digest2=$(sudo podman inspect --format '{{.Digest}}' localhost/remora-ci:latest)
+          id2=$(sudo podman image inspect --format '{{.Id}}' localhost/remora-ci:latest)
+          digests2=$(sudo podman inspect --format '{{.Digest}}{{range .RepoDigests}} {{.}}{{end}}' localhost/remora-ci:latest)
           echo "build 1 digest: $digest1"
           echo "build 2 digest: $digest2"
-          test "$digest1" = "$digest2"
+          # The same image, not the same manifest digest: podman can rewrite
+          # only the manifest, and then records the first digest next to the new one.
+          test "$id1" = "$id2"
+          grep -qF -- "$digest1" <<<"$digests2"
 
   build-apt:
     # No job-level `if:` on this job; see the comment on `test`.
@@ -204,7 +210,7 @@ jobs:
           sudo rm -f /dev/shm/libpod_lock /dev/shm/libpod_rootless_lock_* || true
           podman --version
           skopeo --version
-      - name: Build and verify apt lockfile + no-op rebuild digest stability
+      - name: Build and verify apt lockfile + no-op rebuild image stability
         run: |
           set -euo pipefail
           go build -o remora ./cmd/remora
@@ -232,11 +238,12 @@ jobs:
           # and `bootc container lint`.
           sudo podman build --timestamp 0 -t localhost/remora-ci-apt:latest "$D"
           digest1=$(sudo podman inspect --format '{{.Digest}}' localhost/remora-ci-apt:latest)
+          id1=$(sudo podman image inspect --format '{{.Id}}' localhost/remora-ci-apt:latest)
           test -n "$digest1"
           sudo podman run --rm --entrypoint "" localhost/remora-ci-apt:latest dpkg-query -W htop
 
           # Re-resolve and rebuild with unchanged inputs: lockfile and image
-          # digest must stay identical so `remora apply` treats it as a no-op.
+          # ID must stay identical so `remora apply` treats it as a no-op.
           lock1=$(sha256sum "$D/remora.lock.yaml")
           sudo ./remora upgrade --no-build --dir "$D"
           lock2=$(sha256sum "$D/remora.lock.yaml")
@@ -246,9 +253,14 @@ jobs:
 
           sudo podman build --timestamp 0 -t localhost/remora-ci-apt:latest "$D"
           digest2=$(sudo podman inspect --format '{{.Digest}}' localhost/remora-ci-apt:latest)
+          id2=$(sudo podman image inspect --format '{{.Id}}' localhost/remora-ci-apt:latest)
+          digests2=$(sudo podman inspect --format '{{.Digest}}{{range .RepoDigests}} {{.}}{{end}}' localhost/remora-ci-apt:latest)
           echo "build 1 digest: $digest1"
           echo "build 2 digest: $digest2"
-          test "$digest1" = "$digest2"
+          # The same image, not the same manifest digest: podman can rewrite
+          # only the manifest, and then records the first digest next to the new one.
+          test "$id1" = "$id2"
+          grep -qF -- "$digest1" <<<"$digests2"
 
   required-checks:
     if: always()
