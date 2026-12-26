@@ -103,10 +103,11 @@ switch` only when the built digest changed.
   reconciliation (`InstallUnits`, `UpdateUnits`), and trigger management
   (`EnableTriggers`, `DisableTriggers`, `ArmUupdHook`, `RemoveUupdHook`).
 - **`internal/resolve`** (`internal/resolve/resolve.go`): Best-effort package
-  resolution (`Resolver`, `For`, `Clear`). Currently implements `dnfResolver`
-  using `dnf5 manifest new` inside a container started from the pinned base
-  image, writing `remora.lock.yaml` atomically via a temporary `:Z`-relabeled
-  directory and clearing stale lockfiles whenever resolution does not run.
+  resolution (`Resolver`, `For`, `Clear`). Implements `dnfResolver`
+  (`dnf5 manifest new`) and `aptResolver` (`apt-get -s` simulation), each run
+  inside a container started from the pinned base image. Both write
+  `remora.lock.yaml` atomically; stale lockfiles are cleared whenever
+  resolution does not run.
 - **`internal/pkgmgr`** (`internal/pkgmgr/pkgmgr.go`): Single source of truth
   for the canonical, ordered list of supported package-manager families
   (`Families()`: `dnf`, `zypper`, `pacman`, `apt`, `portage`, `apk`). Shared
@@ -156,17 +157,20 @@ Without a lockfile, the package `RUN` instruction is a static command such as
 `dnf -y install htop`. Podman's layer cache keys on that string, so it cannot
 tell when upstream repositories publish a newer package version.
 
-When a resolver is available (`dnf` via `dnf5 manifest`), `resolve.Resolve` runs
-`dnf5 manifest new --use-system --refresh` inside a container of the base image
-and writes `remora.lock.yaml`. The `Containerfile` `COPY`s that lockfile into
-`/run/remora/` and runs `dnf5 manifest install`. Podman's cache key is now the
+When a resolver is available (`dnf` or `apt`), its `Resolve` method runs inside
+a container of the base image and writes `remora.lock.yaml`: `dnf` uses
+`dnf5 manifest new --use-system --refresh`, and `apt` pins the `pkg=version`
+specs reported by an `apt-get -s install` simulation. The `Containerfile`
+`COPY`s that lockfile into `/run/remora/` and installs from it
+(`dnf5 manifest install`, or `apt-get install`). Podman's cache key is now the
 *resolved package set*: unchanged upstream metadata produces a byte-identical
 lockfile, hits the `COPY` cache, and produces an identical image digest.
 
 Resolution is **strictly best-effort**:
-- Package managers without a resolver (`zypper`, `pacman`, `apt`, `portage`,
-  `apk`), hosts without `podman`, bases without `dnf5-plugin-manifest`, and
-  manifests with `lockfile: false` fall back to the plain install command.
+- Package managers without a resolver (`zypper`, `pacman`, `portage`, `apk`),
+  hosts without `podman`, `dnf` bases without `dnf5-plugin-manifest`, `apt`
+  bases without `apt-get` or a readable dpkg status, and manifests with
+  `lockfile: false` fall back to the plain install command.
 - `generate` and `install --no-build` skip resolution (`wantLock=false`) so they
   never pull or start the base image just to probe it.
 - Any skipped or failed resolution calls `resolve.Clear` to delete any leftover
@@ -199,9 +203,10 @@ ensure identical inputs produce a byte-identical image digest:
    `/var/lib/dnf/history*`, `/run/dnf`, `/var/log/dnf5.log`, `/var/log/dnf/`;
    and `/run/remora` when a lockfile was used). The rpmdb itself is preserved
    because it records installed packages.
-4. **Digest comparison in `remora apply`**: `buildplan.ApplyPlan` compares
-   `registry.LocalDigest` with `bootc.StagedOrBootedDigest()` and exits without
-   calling `bootc switch` when they match.
+4. **Digest comparison in `remora apply`**: `buildplan.ApplyPlan` checks
+   `bootc.Status.StagedOrBootedDigest()` against every digest of the local
+   image (`registry.LocalDigests`) and exits without calling `bootc switch`
+   when any of them matches.
 
 ### Zero-dependency `uupd` integration
 
