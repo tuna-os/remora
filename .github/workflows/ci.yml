@@ -80,7 +80,7 @@ jobs:
           echo stale > "$D/remora.lock.yaml"
           ./remora generate --dir "$D"
           test ! -e "$D/remora.lock.yaml"
-          ! grep -q 'remora.lock.yaml' "$D/Containerfile"
+          if grep -q 'remora.lock.yaml' "$D/Containerfile"; then exit 1; fi
           # Without a resolver the build still installs from the spec list.
           grep -q 'dnf -y install' "$D/Containerfile"
 
@@ -90,7 +90,7 @@ jobs:
           echo stale > "$D/remora.lock.yaml"
           ./remora generate --dir "$D"
           test ! -e "$D/remora.lock.yaml"
-          ! grep -q 'remora.lock.yaml' "$D/Containerfile"
+          if grep -q 'remora.lock.yaml' "$D/Containerfile"; then exit 1; fi
           grep -q 'apt-get install -y' "$D/Containerfile"
 
       - name: Smoke the Nix layer without a container runtime
