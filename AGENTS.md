@@ -67,7 +67,7 @@ go build ./...
 `test`, runs a real `podman build --timestamp 0` and no-op rebuild check against
 `quay.io/fedora/fedora-bootc:latest` in `build`, runs the same against
 `ghcr.io/tuna-os/flounder:base` in `build-apt` (which also exercises the `apt`
-lockfile resolver and asserts the lockfile and rebuild digest are stable), and
+lockfile resolver and asserts the lockfile and rebuilt image ID are stable), and
 gates on a `required-checks` job with `if: always()`
 (`needs: [test, build, build-apt]`), so a skipped or cancelled job reports
 failure rather than an absent check.
