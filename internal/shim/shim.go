@@ -58,32 +58,91 @@ func allNames() []string {
 	return result
 }
 
-// subcommandScan finds the subcommand of a subcommand-style tool: the first
-// word that is not an option, so `dnf -y install vim` is still an install.
-// Help and version flags anywhere on the line always pass through.
-const subcommandScan = `sub=
-for a in "$@"; do
-    case "$a" in
-    --help|-h|--version) sub=; break ;;
-    -*) ;;
-    *) [ -n "$sub" ] || sub=$a ;;
-    esac
-done
-`
+// scanSpec describes the option syntax of one subcommand-style family.
+type scanSpec struct {
+	// valueOpts lists the options that take their value as the next word
+	// (`apt -t bookworm`), so that the value is neither read as the
+	// subcommand nor passed on as a package name.
+	valueOpts string
+	// readOnlyOpts lists the options that make a call read-only (help,
+	// version, dry run, download only). Such a call works on a read-only
+	// /usr and always passes through to the real binary.
+	readOnlyOpts string
+}
 
-// dropSubcommandArgs removes the subcommand and every option word from the
-// arguments handed to remora, which accepts only package names.
-const dropSubcommandArgs = `n=$#
-found=
-while [ "$n" -gt 0 ]; do
+var scanSpecs = map[string]scanSpec{
+	"dnf": {
+		valueOpts:    "-c|--config|-x|--exclude|--enablerepo|--disablerepo|--repo|--repoid|--setopt|--installroot|--releasever|--forcearch",
+		readOnlyOpts: "--help|-h|--version|--assumeno|--downloadonly|--dry-run",
+	},
+	"zypper": {
+		valueOpts:    "-C|--cache-dir|-R|--root|-c|--config|-r|--repo|-t|--type",
+		readOnlyOpts: "--help|-h|--version|-V|-D|--dry-run|-d|--download-only",
+	},
+	"apt": {
+		valueOpts:    "-o|-c|-t|-a",
+		readOnlyOpts: "--help|-h|--version|-s|--simulate|--just-print|--dry-run|--recon|--no-act|--assume-no|--print-uris|-d|--download-only",
+	},
+	"apk": {
+		valueOpts:    "-p|--root|-X|--repository|-t|--virtual|--keys-dir|--repositories-file",
+		readOnlyOpts: "--help|-h|--version|-V|-s|--simulate",
+	},
+}
+
+// scan renders the shell that finds the subcommand of a subcommand-style
+// tool: the first word that is not an option or an option's value, so
+// `dnf -y install vim` and `apt -t bookworm install vim` are installs. A
+// `--` ends option parsing. It sets:
+//
+//	sub      the subcommand, empty when the call must pass through
+//	keep     the 1-based positions of the words that are package arguments
+//	dropped  the options remora cannot take, for the notice to the user
+func (s scanSpec) scan() string {
+	return fmt.Sprintf(`sub=
+keep=
+dropped=
+opt=
+dd=
+pass=
+i=0
+for a in "$@"; do
+    i=$((i + 1))
+    if [ -n "$opt" ]; then
+        dropped="$dropped $opt $a"
+        opt=
+        continue
+    fi
+    if [ -z "$dd" ]; then
+        case "$a" in
+        --) dd=1; continue ;;
+        %[2]s) pass=1; break ;;
+        %[1]s) opt=$a; continue ;;
+        -y|--yes|--assumeyes|--assume-yes|-q|-qq|--quiet) continue ;;
+        -*) dropped="$dropped $a"; continue ;;
+        esac
+    fi
+    if [ -z "$sub" ]; then sub=$a; else keep="$keep $i"; fi
+done
+[ -z "$pass" ] || sub=
+`, s.valueOpts, s.readOnlyOpts)
+}
+
+// keepPackageArgs rebuilds "$@" from the words that scan marked in keep.
+// remora takes package names only, so the subcommand and every option are
+// gone.
+const keepPackageArgs = `n=$#
+i=0
+while [ "$i" -lt "$n" ]; do
+    i=$((i + 1))
     a=$1
     shift
-    n=$((n - 1))
-    case "$a" in
-    -*) ;;
-    *) if [ -z "$found" ]; then found=1; else set -- "$@" "$a"; fi ;;
+    case " $keep " in
+    *" $i "*) set -- "$@" "$a" ;;
     esac
-done`
+done
+if [ -n "$dropped" ]; then
+    echo "remora does not take options, so these are not passed on:$dropped" >&2
+fi`
 
 // Script renders the shim for one command of a package-manager family.
 func Script(pm, name string) (string, error) {
@@ -93,8 +152,8 @@ func Script(pm, name string) (string, error) {
 	switch pm {
 	case "dnf", "zypper", "apt":
 		// Subcommand-style tools. Map mutating subcommands to remora verbs.
-		shiftArgs = dropSubcommandArgs
-		dispatch = subcommandScan + `case "$sub" in
+		shiftArgs = keepPackageArgs
+		dispatch = scanSpecs[pm].scan() + `case "$sub" in
 install|in) op=install ;;
 remove|rm|erase|purge|autoremove) op=remove ;;
 upgrade|update|dist-upgrade|dup) op=build ;;
@@ -119,8 +178,8 @@ esac`
 *) op=install ;;
 esac`
 	case "apk":
-		shiftArgs = dropSubcommandArgs
-		dispatch = subcommandScan + `case "$sub" in
+		shiftArgs = keepPackageArgs
+		dispatch = scanSpecs[pm].scan() + `case "$sub" in
 add) op=install ;;
 del) op=remove ;;
 upgrade) op=build ;;

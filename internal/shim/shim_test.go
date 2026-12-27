@@ -98,17 +98,52 @@ func TestShimLeadingOptions(t *testing.T) {
 		args     []string
 		real     bool   // reaches the real binary
 		suggests string // exact "  remora ..." line expected when intercepted
+		notice   string // substring of the dropped-options notice, "" for none
 	}{
-		{"dnf", []string{"-y", "install", "vim"}, false, "  remora install vim"},
-		{"apt", []string{"-y", "install", "vim"}, false, "  remora install vim"},
-		{"apt", []string{"install", "-y", "vim"}, false, "  remora install vim"},
-		{"dnf", []string{"--assumeyes", "--refresh", "remove", "vim", "-q"}, false, "  remora remove vim"},
-		{"apk", []string{"-q", "add", "vim"}, false, "  remora install vim"},
-		{"dnf", []string{"search", "vim"}, true, ""},
-		{"dnf", []string{"-y", "search", "vim"}, true, ""},
-		{"dnf", []string{"--version"}, true, ""},
-		{"apt", []string{"install", "--help"}, true, ""},
-		{"apt", []string{"-h"}, true, ""},
+		{"dnf", []string{"-y", "install", "vim"}, false, "  remora install vim", ""},
+		{"apt", []string{"-y", "install", "vim"}, false, "  remora install vim", ""},
+		{"apt", []string{"install", "-y", "vim"}, false, "  remora install vim", ""},
+		{"dnf", []string{"--assumeyes", "--refresh", "remove", "vim", "-q"}, false, "  remora remove vim", "--refresh"},
+		{"apk", []string{"-q", "add", "vim"}, false, "  remora install vim", ""},
+		{"zypper", []string{"--non-interactive", "in", "vim"}, false, "  remora install vim", "--non-interactive"},
+		{"zypper", []string{"-n", "remove", "vim"}, false, "  remora remove vim", "-n"},
+		// Options with a separate value, before and after the subcommand.
+		{"apt", []string{"-t", "bookworm", "install", "vim"}, false, "  remora install vim", "-t bookworm"},
+		{"apt", []string{"-o", "APT::Get::Assume-Yes=true", "install", "vim"}, false, "  remora install vim", "-o APT::Get::Assume-Yes=true"},
+		{"apt", []string{"install", "-t", "bookworm", "vim"}, false, "  remora install vim", "-t bookworm"},
+		{"dnf", []string{"-c", "/etc/my.conf", "install", "vim"}, false, "  remora install vim", "-c /etc/my.conf"},
+		{"dnf", []string{"install", "--enablerepo=extra", "vim"}, false, "  remora install vim", "--enablerepo=extra"},
+		{"zypper", []string{"-C", "/tmp/cache", "in", "vim"}, false, "  remora install vim", "-C /tmp/cache"},
+		{"zypper", []string{"in", "-t", "pattern", "devel_basis"}, false, "  remora install devel_basis", "-t pattern"},
+		{"apk", []string{"-p", "/root", "add", "vim"}, false, "  remora install vim", "-p /root"},
+		{"apk", []string{"add", "-t", ".build", "gcc"}, false, "  remora install gcc", "-t .build"},
+		{"apt", []string{"install", "--no-install-recommends", "vim"}, false, "  remora install vim", "--no-install-recommends"},
+		// `--` ends option parsing.
+		{"apt", []string{"install", "--", "-x"}, false, "  remora install -x", ""},
+		{"apt", []string{"--", "install", "vim"}, false, "  remora install vim", ""},
+		// Read-only calls reach the real binary.
+		{"dnf", []string{"search", "vim"}, true, "", ""},
+		{"dnf", []string{"-y", "search", "vim"}, true, "", ""},
+		{"dnf", []string{"--version"}, true, "", ""},
+		{"apt", []string{"install", "--help"}, true, "", ""},
+		{"apt", []string{"-h"}, true, "", ""},
+		{"apt", []string{"-t", "bookworm", "search", "vim"}, true, "", ""},
+		{"apt", []string{"-o", "K=V", "show", "vim"}, true, "", ""},
+		// Dry-run and simulate flags are read-only and pass through.
+		{"apt", []string{"install", "-s", "vim"}, true, "", ""},
+		{"apt", []string{"-s", "install", "vim"}, true, "", ""},
+		{"apt", []string{"install", "--simulate", "vim"}, true, "", ""},
+		{"apt", []string{"--dry-run", "install", "vim"}, true, "", ""},
+		{"apt", []string{"install", "--print-uris", "vim"}, true, "", ""},
+		{"dnf", []string{"install", "--assumeno", "vim"}, true, "", ""},
+		{"dnf", []string{"install", "--downloadonly", "vim"}, true, "", ""},
+		{"zypper", []string{"--dry-run", "in", "vim"}, true, "", ""},
+		{"zypper", []string{"in", "-D", "vim"}, true, "", ""},
+		{"apk", []string{"add", "-s", "vim"}, true, "", ""},
+		// A value that looks like a read-only flag is a value, not a flag.
+		{"apt", []string{"install", "-o", "-s", "vim"}, false, "  remora install vim", "-o -s"},
+		// After `--` a word is a package name, whatever it looks like.
+		{"apt", []string{"install", "--", "-s"}, false, "  remora install -s", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.pm+" "+strings.Join(c.args, " "), func(t *testing.T) {
@@ -148,6 +183,13 @@ func TestShimLeadingOptions(t *testing.T) {
 			}
 			if !slices.Contains(strings.Split(string(out), "\n"), c.suggests) {
 				t.Fatalf("want suggestion line %q, got %q", c.suggests, out)
+			}
+			hasNotice := strings.Contains(string(out), "these are not passed on:")
+			if (c.notice != "") != hasNotice {
+				t.Fatalf("dropped-options notice present = %v, want %v; output %q", hasNotice, c.notice != "", out)
+			}
+			if c.notice != "" && !strings.Contains(string(out), c.notice) {
+				t.Fatalf("notice should mention %q, got %q", c.notice, out)
 			}
 		})
 	}

@@ -407,8 +407,12 @@ on bootc systems, ahead of `/usr/bin` in PATH). `dnf install foo` — which
 could never work against a read-only `/usr` anyway — now explains what's
 going on and offers to run `remora install foo` for you. Read-only
 subcommands (`search`, `info`, `pacman -Q`, …) pass through to the real
-binary. `sudo remora shims --remove` uninstalls; foreign files are never
-overwritten or deleted.
+binary, and so do `--help`, `--version` and dry-run flags such as
+`apt install -s`. Options before or after the subcommand (`dnf -y install`,
+`apt -t bookworm install`) do not hide it, but `remora install` takes package
+names only, so the shim does not pass them on and lists the ones it dropped
+(`-y` and `-q` are dropped without a note). `sudo remora shims --remove`
+uninstalls; foreign files are never overwritten or deleted.
 
 ## uupd integration (zero dependencies)
 
