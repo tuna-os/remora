@@ -70,6 +70,13 @@ type scanSpec struct {
 	// left (`-yt bookworm`). `--name=value` is one word and needs no entry.
 	valueLong  string // `|`-separated long options
 	valueShort string // `|`-separated letters
+	// valueShortBefore and valueShortAfter list letters that take a value
+	// only before the subcommand (a global option) or only after it (a
+	// command option), because the same letter means something else on the
+	// other side of it. zypper's `-C` is `--cache-dir DIR` before the
+	// subcommand and the boolean `--capability` after it.
+	valueShortBefore string // `|`-separated letters
+	valueShortAfter  string // `|`-separated letters
 	// readOnlyLong and readOnlyShort list the options that make a call
 	// read-only (help, version, dry run, download only). Such a call works
 	// on a read-only /usr and always passes through to the real binary.
@@ -77,30 +84,41 @@ type scanSpec struct {
 	readOnlyShort string
 }
 
+// The value lists below come from the tools' own option tables: dnf5
+// (`dnf5 <command> --help`), dnf4 (dnf/cli/option_parser.py), apt
+// (apt-private/private-cmndline.cc), zypper(8) and apk(8) of apk-tools 3.
 var scanSpecs = map[string]scanSpec{
 	"dnf": {
-		valueLong: "--config|--exclude|--enablerepo|--disablerepo|--repo|--repoid|--setopt|--installroot|--releasever|--forcearch|" +
-			"--debuglevel|--errorlevel|--disableplugin|--enableplugin|--disableexcludes|--color|--rpmverbosity|--sleeptime|" +
-			"--reposdir|--repofrompath|--addrepo|--from-repo|--comment|--advisory|--advisories|--bz|--cve|--sec-severity|--destdir|--downloaddir",
-		valueShort:    "c|x|d|e",
+		valueLong: "--config|--exclude|--excludepkgs|--enablerepo|--disablerepo|--enable-repo|--disable-repo|--repo|--repoid|--setopt|--setvar|" +
+			"--installroot|--releasever|--releasever-major|--releasever-minor|--forcearch|--debuglevel|--errorlevel|--randomwait|" +
+			"--disableplugin|--enableplugin|--disable-plugin|--enable-plugin|--disableexcludes|--disableexcludepkgs|--color|--rpmverbosity|" +
+			"--from-repo|--installed-from-repo|--from-vendor|--comment|--destdir|--downloaddir|--store|--limit|--dump-repo-config|--repofrompath|" +
+			"--advisory|--advisories|--advisory-severities|--bz|--bzs|--cve|--cves|--sec-severity|--secseverity|" +
+			"--allow-vendor-change-to|--allow-vendor-change-from|--allow-vendor-change-for-pkgs|--with-vendor-policy|--disable-vendor-policy-source",
+		valueShort:    "c|x|d|e|R",
 		readOnlyLong:  "--help|--version|--assumeno|--downloadonly|--dry-run",
 		readOnlyShort: "h",
 	},
 	"zypper": {
-		valueLong: "--cache-dir|--root|--config|--repo|--type|--from|--plus-repo|--plus-content|--priority|--userdata|" +
-			"--pkg-cache-dir|--raw-cache-dir|--solv-cache-dir|--reposd-dir|--installroot|--releasever",
-		valueShort:    "C|R|c|r|t",
-		readOnlyLong:  "--help|--version|--dry-run|--download-only",
-		readOnlyShort: "h|V|D|d",
+		valueLong: "--config|--table-style|--reposd-dir|--servicesd-dir|--cache-dir|--raw-cache-dir|--solv-cache-dir|--pkg-cache-dir|--userdata|" +
+			"--plus-repo|--plus-content|--releasever|--root|--installroot|--solver-focus|" +
+			"--repo|--type|--from|--download|--filter-version-change|--priority",
+		valueShort:       "c|p|s",
+		valueShortBefore: "C|R|D",
+		valueShortAfter:  "r|t",
+		readOnlyLong:     "--help|--version|--dry-run|--download-only",
+		readOnlyShort:    "h|V|D|d",
 	},
 	"apt": {
-		valueLong:     "--option|--config-file|--target-release|--default-release|--host-architecture",
-		valueShort:    "o|c|t|a",
+		valueLong: "--option|--config-file|--target-release|--default-release|--snapshot|--solver|--planner|--comment|--error-on|" +
+			"--host-architecture|--build-profiles|--with-source|--cli-version",
+		valueShort:    "o|c|t|S|a|P|e",
 		readOnlyLong:  "--help|--version|--simulate|--just-print|--dry-run|--recon|--no-act|--assume-no|--print-uris|--download-only",
-		readOnlyShort: "h|s|d",
+		readOnlyShort: "h|v|s|d",
 	},
 	"apk": {
-		valueLong:     "--root|--repository|--virtual|--keys-dir|--repositories-file|--arch|--cache-dir|--wait|--cache-max-age|--progress-fd|--timeout",
+		valueLong: "--root|--repository|--repository-config|--virtual|--keys-dir|--repositories-file|--arch|--cache-dir|--cache-max-age|" +
+			"--preupgrade-depends|--progress-fd|--timeout|--uvol-manager|--wait",
 		valueShort:    "p|X|t|A",
 		readOnlyLong:  "--help|--version|--simulate",
 		readOnlyShort: "h|V|s",
@@ -137,7 +155,7 @@ for a in "$@"; do
             while [ -n "$rest" ]; do
                 l=${rest%"${rest#?}"}
                 rest=${rest#?}
-                case "$l" in
+@POSITION@                case "$l" in
                 @ROSHORT@) pass=1; break ;;
                 @VALSHORT@) noisy=1; [ -n "$rest" ] || take=1; break ;;
                 y|q) ;;
@@ -168,11 +186,28 @@ done
 //	dropped  the options remora cannot take, for the notice to the user
 func (s scanSpec) scan() string {
 	return strings.NewReplacer(
+		"@POSITION@", s.positionCases(),
 		"@ROLONG@", s.readOnlyLong,
 		"@VALLONG@", s.valueLong,
 		"@ROSHORT@", s.readOnlyShort,
 		"@VALSHORT@", s.valueShort,
 	).Replace(scanTemplate)
+}
+
+// positionCases renders the letters whose meaning depends on which side of
+// the subcommand they are on, or nothing when the family has none. The cases
+// run before the read-only letters, so zypper's `-D` is `--reposd-dir DIR`
+// before the subcommand and the read-only `--dry-run` after it.
+func (s scanSpec) positionCases() string {
+	const take = `noisy=1; [ -n "$rest" ] || take=1; break ;;`
+	var b strings.Builder
+	if s.valueShortBefore != "" {
+		fmt.Fprintf(&b, "                if [ -z \"$sub\" ]; then\n                    case \"$l\" in\n                    %s) %s\n                    esac\n                fi\n", s.valueShortBefore, take)
+	}
+	if s.valueShortAfter != "" {
+		fmt.Fprintf(&b, "                if [ -n \"$sub\" ]; then\n                    case \"$l\" in\n                    %s) %s\n                    esac\n                fi\n", s.valueShortAfter, take)
+	}
+	return b.String()
 }
 
 // keepPackageArgs rebuilds "$@" from the words that scan marked in keep.
