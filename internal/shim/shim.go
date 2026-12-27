@@ -58,13 +58,43 @@ func allNames() []string {
 	return result
 }
 
+// subcommandScan finds the subcommand of a subcommand-style tool: the first
+// word that is not an option, so `dnf -y install vim` is still an install.
+// Help and version flags anywhere on the line always pass through.
+const subcommandScan = `sub=
+for a in "$@"; do
+    case "$a" in
+    --help|-h|--version) sub=; break ;;
+    -*) ;;
+    *) [ -n "$sub" ] || sub=$a ;;
+    esac
+done
+`
+
+// dropSubcommandArgs removes the subcommand and every option word from the
+// arguments handed to remora, which accepts only package names.
+const dropSubcommandArgs = `n=$#
+found=
+while [ "$n" -gt 0 ]; do
+    a=$1
+    shift
+    n=$((n - 1))
+    case "$a" in
+    -*) ;;
+    *) if [ -z "$found" ]; then found=1; else set -- "$@" "$a"; fi ;;
+    esac
+done`
+
 // Script renders the shim for one command of a package-manager family.
 func Script(pm, name string) (string, error) {
 	var dispatch string
+	// shiftArgs prepares "$@" for remora once op is known.
+	shiftArgs := "shift"
 	switch pm {
 	case "dnf", "zypper", "apt":
 		// Subcommand-style tools. Map mutating subcommands to remora verbs.
-		dispatch = `case "${1:-}" in
+		shiftArgs = dropSubcommandArgs
+		dispatch = subcommandScan + `case "$sub" in
 install|in) op=install ;;
 remove|rm|erase|purge|autoremove) op=remove ;;
 upgrade|update|dist-upgrade|dup) op=build ;;
@@ -89,7 +119,8 @@ esac`
 *) op=install ;;
 esac`
 	case "apk":
-		dispatch = `case "${1:-}" in
+		shiftArgs = dropSubcommandArgs
+		dispatch = subcommandScan + `case "$sub" in
 add) op=install ;;
 del) op=remove ;;
 upgrade) op=build ;;
@@ -115,7 +146,7 @@ done
 if [ -z "$op" ]; then
     exec "$real" "$@"
 fi
-shift
+%[3]s
 
 echo "This is a bootc (image-based) system: /usr is read-only, so '%[1]s' cannot change packages here." >&2
 if [ "$op" = build ]; then
@@ -133,7 +164,7 @@ if [ -t 0 ] && [ -t 2 ]; then
     esac
 fi
 exit 1
-`, name, dispatch), nil
+`, name, dispatch, shiftArgs), nil
 }
 
 // Install writes the shims for pm into dir (Dir in production). It refuses

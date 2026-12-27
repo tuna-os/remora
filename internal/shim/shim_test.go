@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -80,6 +81,75 @@ func TestShimBehaviour(t *testing.T) {
 	out, _ = exec.Command(shimPath, "upgrade").CombinedOutput()
 	if !strings.Contains(string(out), "remora build") {
 		t.Fatalf("upgrade output should point at remora build, got %q", out)
+	}
+}
+
+// TestShimLeadingOptions runs the generated dnf and apt shims with option
+// flags before or after the subcommand. Mutating subcommands must be
+// intercepted whatever options precede them, the suggested remora command
+// must carry no option words, and read-only calls must still reach the real
+// binary.
+func TestShimLeadingOptions(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	cases := []struct {
+		pm       string
+		args     []string
+		real     bool   // reaches the real binary
+		suggests string // exact "  remora ..." line expected when intercepted
+	}{
+		{"dnf", []string{"-y", "install", "vim"}, false, "  remora install vim"},
+		{"apt", []string{"-y", "install", "vim"}, false, "  remora install vim"},
+		{"apt", []string{"install", "-y", "vim"}, false, "  remora install vim"},
+		{"dnf", []string{"--assumeyes", "--refresh", "remove", "vim", "-q"}, false, "  remora remove vim"},
+		{"apk", []string{"-q", "add", "vim"}, false, "  remora install vim"},
+		{"dnf", []string{"search", "vim"}, true, ""},
+		{"dnf", []string{"-y", "search", "vim"}, true, ""},
+		{"dnf", []string{"--version"}, true, ""},
+		{"apt", []string{"install", "--help"}, true, ""},
+		{"apt", []string{"-h"}, true, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.pm+" "+strings.Join(c.args, " "), func(t *testing.T) {
+			dir := t.TempDir()
+			script, err := Script(c.pm, c.pm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fake := filepath.Join(dir, "real-"+c.pm)
+			if err := os.WriteFile(fake, []byte("#!/bin/sh\necho REAL:$@\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			paths := "/usr/bin/" + c.pm + " /usr/sbin/" + c.pm + " /sbin/" + c.pm + " /bin/" + c.pm
+			if !strings.Contains(script, paths) {
+				t.Fatalf("shim real-binary search list not found")
+			}
+			script = strings.Replace(script, paths, fake, 1)
+			shimPath := filepath.Join(dir, c.pm)
+			if err := os.WriteFile(shimPath, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(shimPath, c.args...)
+			cmd.Stdin = nil
+			out, err := cmd.CombinedOutput()
+			reached := strings.Contains(string(out), "REAL:")
+			if reached != c.real {
+				t.Fatalf("reached real binary = %v, want %v; output %q", reached, c.real, out)
+			}
+			if c.real {
+				if want := "REAL:" + strings.Join(c.args, " "); !strings.Contains(string(out), want) {
+					t.Fatalf("real binary args: got %q, want %q", out, want)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("intercepted call should exit non-zero when not confirmed")
+			}
+			if !slices.Contains(strings.Split(string(out), "\n"), c.suggests) {
+				t.Fatalf("want suggestion line %q, got %q", c.suggests, out)
+			}
+		})
 	}
 }
 
