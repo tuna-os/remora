@@ -59,46 +59,57 @@ func allNames() []string {
 }
 
 // scanSpec describes the option syntax of one subcommand-style family.
+// Long options (`--name`) are matched as whole words and short options are
+// matched letter by letter, since short flags bundle (`apt -qs`, `-yt NAME`).
 type scanSpec struct {
-	// valueOpts lists the options that take their value as the next word
-	// (`apt -t bookworm`), so that the value is neither read as the
-	// subcommand nor passed on as a package name.
-	valueOpts string
-	// readOnlyOpts lists the options that make a call read-only (help,
-	// version, dry run, download only). Such a call works on a read-only
-	// /usr and always passes through to the real binary.
-	readOnlyOpts string
+	// valueLong and valueShort list the options that take their value as
+	// the next word (`apt --target-release bookworm`, `apt -t bookworm`),
+	// so that the value is neither read as the subcommand nor passed on as
+	// a package name. A short value letter ends its bundle: the rest of the
+	// word is the value (`-tbookworm`), or the next word when nothing is
+	// left (`-yt bookworm`). `--name=value` is one word and needs no entry.
+	valueLong  string // `|`-separated long options
+	valueShort string // `|`-separated letters
+	// readOnlyLong and readOnlyShort list the options that make a call
+	// read-only (help, version, dry run, download only). Such a call works
+	// on a read-only /usr and always passes through to the real binary.
+	readOnlyLong  string
+	readOnlyShort string
 }
 
 var scanSpecs = map[string]scanSpec{
 	"dnf": {
-		valueOpts:    "-c|--config|-x|--exclude|--enablerepo|--disablerepo|--repo|--repoid|--setopt|--installroot|--releasever|--forcearch",
-		readOnlyOpts: "--help|-h|--version|--assumeno|--downloadonly|--dry-run",
+		valueLong: "--config|--exclude|--enablerepo|--disablerepo|--repo|--repoid|--setopt|--installroot|--releasever|--forcearch|" +
+			"--debuglevel|--errorlevel|--disableplugin|--enableplugin|--disableexcludes|--color|--rpmverbosity|--sleeptime|" +
+			"--reposdir|--repofrompath|--addrepo|--from-repo|--comment|--advisory|--advisories|--bz|--cve|--sec-severity|--destdir|--downloaddir",
+		valueShort:    "c|x|d|e",
+		readOnlyLong:  "--help|--version|--assumeno|--downloadonly|--dry-run",
+		readOnlyShort: "h",
 	},
 	"zypper": {
-		valueOpts:    "-C|--cache-dir|-R|--root|-c|--config|-r|--repo|-t|--type",
-		readOnlyOpts: "--help|-h|--version|-V|-D|--dry-run|-d|--download-only",
+		valueLong: "--cache-dir|--root|--config|--repo|--type|--from|--plus-repo|--plus-content|--priority|--userdata|" +
+			"--pkg-cache-dir|--raw-cache-dir|--solv-cache-dir|--reposd-dir|--installroot|--releasever",
+		valueShort:    "C|R|c|r|t",
+		readOnlyLong:  "--help|--version|--dry-run|--download-only",
+		readOnlyShort: "h|V|D|d",
 	},
 	"apt": {
-		valueOpts:    "-o|-c|-t|-a",
-		readOnlyOpts: "--help|-h|--version|-s|--simulate|--just-print|--dry-run|--recon|--no-act|--assume-no|--print-uris|-d|--download-only",
+		valueLong:     "--option|--config-file|--target-release|--default-release|--host-architecture",
+		valueShort:    "o|c|t|a",
+		readOnlyLong:  "--help|--version|--simulate|--just-print|--dry-run|--recon|--no-act|--assume-no|--print-uris|--download-only",
+		readOnlyShort: "h|s|d",
 	},
 	"apk": {
-		valueOpts:    "-p|--root|-X|--repository|-t|--virtual|--keys-dir|--repositories-file",
-		readOnlyOpts: "--help|-h|--version|-V|-s|--simulate",
+		valueLong:     "--root|--repository|--virtual|--keys-dir|--repositories-file|--arch|--cache-dir|--wait|--cache-max-age|--progress-fd|--timeout",
+		valueShort:    "p|X|t|A",
+		readOnlyLong:  "--help|--version|--simulate",
+		readOnlyShort: "h|V|s",
 	},
 }
 
-// scan renders the shell that finds the subcommand of a subcommand-style
-// tool: the first word that is not an option or an option's value, so
-// `dnf -y install vim` and `apt -t bookworm install vim` are installs. A
-// `--` ends option parsing. It sets:
-//
-//	sub      the subcommand, empty when the call must pass through
-//	keep     the 1-based positions of the words that are package arguments
-//	dropped  the options remora cannot take, for the notice to the user
-func (s scanSpec) scan() string {
-	return fmt.Sprintf(`sub=
+// scanTemplate is the option scan of the subcommand-style shims. The @NAME@
+// placeholders are filled from a scanSpec.
+const scanTemplate = `sub=
 keep=
 dropped=
 opt=
@@ -115,16 +126,53 @@ for a in "$@"; do
     if [ -z "$dd" ]; then
         case "$a" in
         --) dd=1; continue ;;
-        %[2]s) pass=1; break ;;
-        %[1]s) opt=$a; continue ;;
-        -y|--yes|--assumeyes|--assume-yes|-q|-qq|--quiet) continue ;;
-        -*) dropped="$dropped $a"; continue ;;
+        @ROLONG@) pass=1; break ;;
+        @VALLONG@) opt=$a; continue ;;
+        --yes|--assumeyes|--assume-yes|--quiet) continue ;;
+        --*) dropped="$dropped $a"; continue ;;
+        -?*)
+            rest=${a#-}
+            noisy=
+            take=
+            while [ -n "$rest" ]; do
+                l=${rest%"${rest#?}"}
+                rest=${rest#?}
+                case "$l" in
+                @ROSHORT@) pass=1; break ;;
+                @VALSHORT@) noisy=1; [ -n "$rest" ] || take=1; break ;;
+                y|q) ;;
+                *) noisy=1 ;;
+                esac
+            done
+            [ -z "$pass" ] || break
+            if [ -n "$take" ]; then
+                opt=$a
+            elif [ -n "$noisy" ]; then
+                dropped="$dropped $a"
+            fi
+            continue ;;
         esac
     fi
     if [ -z "$sub" ]; then sub=$a; else keep="$keep $i"; fi
 done
 [ -z "$pass" ] || sub=
-`, s.valueOpts, s.readOnlyOpts)
+`
+
+// scan renders the shell that finds the subcommand of a subcommand-style
+// tool: the first word that is not an option or an option's value, so
+// `dnf -y install vim` and `apt -t bookworm install vim` are installs. A
+// `--` ends option parsing. It sets:
+//
+//	sub      the subcommand, empty when the call must pass through
+//	keep     the 1-based positions of the words that are package arguments
+//	dropped  the options remora cannot take, for the notice to the user
+func (s scanSpec) scan() string {
+	return strings.NewReplacer(
+		"@ROLONG@", s.readOnlyLong,
+		"@VALLONG@", s.valueLong,
+		"@ROSHORT@", s.readOnlyShort,
+		"@VALSHORT@", s.valueShort,
+	).Replace(scanTemplate)
 }
 
 // keepPackageArgs rebuilds "$@" from the words that scan marked in keep.
