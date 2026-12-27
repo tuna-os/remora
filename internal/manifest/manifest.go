@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/tuna-os/remora/internal/pkgmgr"
 	"gopkg.in/yaml.v3"
@@ -285,9 +286,11 @@ func (m *Manifest) RemoveNixPackages(pkgs []string) []string {
 	return removed
 }
 
-// Validate rejects manifests the generator can't act on. Package names are
-// checked because they are interpolated into the generated Containerfile RUN
-// line and passed as package-manager arguments.
+// Validate rejects manifests the generator can't act on. Package names, base,
+// image and schedule are checked because they are interpolated into the
+// generated Containerfile and systemd timer unit, where a control character
+// (a newline above all) would inject extra lines. An extra_run entry may not
+// contain a line that closes the layer's heredoc.
 func (m *Manifest) Validate() error {
 	return m.validate(false)
 }
@@ -297,7 +300,29 @@ func (m *Manifest) validate(allowOptionPackages bool) error {
 		return fmt.Errorf("package_manager must be one of %s (or empty for auto), got %q",
 			strings.Join(pkgmgr.Families(), ", "), m.PackageManager)
 	}
+	if err := noControlChars("base", m.Base); err != nil {
+		return err
+	}
+	if strings.IndexFunc(m.Base, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("base %q contains whitespace", m.Base)
+	}
+	if err := noControlChars("schedule", m.Schedule); err != nil {
+		return err
+	}
+	if err := noControlChars("image tag", m.Image); err != nil {
+		return err
+	}
+	for _, run := range m.ExtraRun {
+		for line := range strings.SplitSeq(run, "\n") {
+			if strings.TrimSpace(line) == "REMORA_EOF" {
+				return fmt.Errorf("extra_run entry %q contains the heredoc terminator REMORA_EOF", run)
+			}
+		}
+	}
 	for _, p := range m.Packages {
+		if err := noControlChars("package name", p); err != nil {
+			return err
+		}
 		if !allowOptionPackages && strings.HasPrefix(p, "-") {
 			return fmt.Errorf("package name %q looks like a package-manager option", p)
 		}
@@ -334,6 +359,15 @@ func (m *Manifest) validate(allowOptionPackages bool) error {
 	}
 	if m.Image != "" && strings.ContainsAny(m.Image, " \t\n'\"") {
 		return fmt.Errorf("image tag %q contains whitespace or quotes", m.Image)
+	}
+	return nil
+}
+
+// noControlChars rejects a value containing a control character (\n, \r, NUL,
+// escape, ...), which would end the generated line it is interpolated into.
+func noControlChars(what, v string) error {
+	if strings.ContainsFunc(v, unicode.IsControl) {
+		return fmt.Errorf("%s %q contains a control character", what, v)
 	}
 	return nil
 }
