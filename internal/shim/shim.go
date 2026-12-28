@@ -171,7 +171,7 @@ for a in "$@"; do
             continue ;;
         esac
     fi
-    if [ -z "$sub" ]; then sub=$a; else keep="$keep $i"; fi
+    if [ -z "$sub" ]; then sub=$a; else case "$a" in -*) dropped="$dropped $a";; *) keep="$keep $i";; esac; fi
 done
 [ -z "$pass" ] || sub=
 `

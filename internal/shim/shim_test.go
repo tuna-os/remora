@@ -208,10 +208,10 @@ func TestShimLeadingOptions(t *testing.T) {
 		{"dnf", []string{"-yC", "install", "vim"}, false, "  remora install vim", "-yC"},
 		// The bundled letter after a value letter is part of the value.
 		{"apt", []string{"-os", "install", "vim"}, false, "  remora install vim", "-os"},
-		// A lone dash is a word, not an option.
-		{"apt", []string{"install", "-"}, false, "  remora install -", ""},
+		// A lone dash is dropped, not passed as a package name.
+		{"apt", []string{"install", "-", "vim"}, false, "  remora install vim", "-"},
 		// `--` ends option parsing.
-		{"apt", []string{"install", "--", "-x"}, false, "  remora install -x", ""},
+		{"apt", []string{"install", "--", "-x", "vim"}, false, "  remora install vim", "-x"},
 		{"apt", []string{"--", "install", "vim"}, false, "  remora install vim", ""},
 		// Read-only calls reach the real binary.
 		{"dnf", []string{"search", "vim"}, true, "", ""},
@@ -234,8 +234,8 @@ func TestShimLeadingOptions(t *testing.T) {
 		{"apk", []string{"add", "-s", "vim"}, true, "", ""},
 		// A value that looks like a read-only flag is a value, not a flag.
 		{"apt", []string{"install", "-o", "-s", "vim"}, false, "  remora install vim", "-o -s"},
-		// After `--` a word is a package name, whatever it looks like.
-		{"apt", []string{"install", "--", "-s"}, false, "  remora install -s", ""},
+		// After `--` a dash-leading word is dropped, not passed as a package name.
+		{"apt", []string{"install", "--", "-s", "vim"}, false, "  remora install vim", "-s"},
 	}
 	for _, c := range cases {
 		t.Run(c.pm+" "+strings.Join(c.args, " "), func(t *testing.T) {
