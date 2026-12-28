@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -81,6 +82,287 @@ func TestShimBehaviour(t *testing.T) {
 	if !strings.Contains(string(out), "remora build") {
 		t.Fatalf("upgrade output should point at remora build, got %q", out)
 	}
+}
+
+// TestShimLeadingOptions runs the generated dnf and apt shims with option
+// flags before or after the subcommand. Mutating subcommands must be
+// intercepted whatever options precede them, the suggested remora command
+// must carry no option words, and read-only calls must still reach the real
+// binary.
+func TestShimLeadingOptions(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	cases := []struct {
+		pm       string
+		args     []string
+		real     bool   // reaches the real binary
+		suggests string // exact "  remora ..." line expected when intercepted
+		notice   string // substring of the dropped-options notice, "" for none
+	}{
+		{"dnf", []string{"-y", "install", "vim"}, false, "  remora install vim", ""},
+		{"apt", []string{"-y", "install", "vim"}, false, "  remora install vim", ""},
+		{"apt", []string{"install", "-y", "vim"}, false, "  remora install vim", ""},
+		{"dnf", []string{"--assumeyes", "--refresh", "remove", "vim", "-q"}, false, "  remora remove vim", "--refresh"},
+		{"apk", []string{"-q", "add", "vim"}, false, "  remora install vim", ""},
+		{"zypper", []string{"--non-interactive", "in", "vim"}, false, "  remora install vim", "--non-interactive"},
+		{"zypper", []string{"-n", "remove", "vim"}, false, "  remora remove vim", "-n"},
+		// Options with a separate value, before and after the subcommand.
+		{"apt", []string{"-t", "bookworm", "install", "vim"}, false, "  remora install vim", "-t bookworm"},
+		{"apt", []string{"-o", "APT::Get::Assume-Yes=true", "install", "vim"}, false, "  remora install vim", "-o APT::Get::Assume-Yes=true"},
+		{"apt", []string{"install", "-t", "bookworm", "vim"}, false, "  remora install vim", "-t bookworm"},
+		{"dnf", []string{"-c", "/etc/my.conf", "install", "vim"}, false, "  remora install vim", "-c /etc/my.conf"},
+		{"dnf", []string{"install", "--enablerepo=extra", "vim"}, false, "  remora install vim", "--enablerepo=extra"},
+		{"zypper", []string{"-C", "/tmp/cache", "in", "vim"}, false, "  remora install vim", "-C /tmp/cache"},
+		{"zypper", []string{"in", "-t", "pattern", "devel_basis"}, false, "  remora install devel_basis", "-t pattern"},
+		{"apk", []string{"-p", "/root", "add", "vim"}, false, "  remora install vim", "-p /root"},
+		{"apk", []string{"add", "-t", ".build", "gcc"}, false, "  remora install gcc", "-t .build"},
+		{"apt", []string{"install", "--no-install-recommends", "vim"}, false, "  remora install vim", "--no-install-recommends"},
+		// Long forms of value options, before and after the subcommand.
+		{"apt", []string{"install", "--target-release", "bookworm", "vim"}, false, "  remora install vim", "--target-release bookworm"},
+		{"apt", []string{"--target-release", "bookworm", "install", "vim"}, false, "  remora install vim", "--target-release bookworm"},
+		{"apt", []string{"--default-release", "bookworm", "install", "vim"}, false, "  remora install vim", "--default-release bookworm"},
+		{"apt", []string{"install", "--default-release", "bookworm", "vim"}, false, "  remora install vim", "--default-release bookworm"},
+		{"apt", []string{"install", "--option", "K=V", "vim"}, false, "  remora install vim", "--option K=V"},
+		{"apt", []string{"--option", "K=V", "install", "vim"}, false, "  remora install vim", "--option K=V"},
+		{"apt", []string{"--config-file", "/etc/x.conf", "install", "vim"}, false, "  remora install vim", "--config-file /etc/x.conf"},
+		{"apt", []string{"--host-architecture", "arm64", "install", "vim"}, false, "  remora install vim", "--host-architecture arm64"},
+		{"apt", []string{"install", "--target-release=bookworm", "vim"}, false, "  remora install vim", "--target-release=bookworm"},
+		// More value options per family.
+		{"dnf", []string{"-d", "1", "install", "vim"}, false, "  remora install vim", "-d 1"},
+		{"dnf", []string{"--debuglevel", "1", "install", "vim"}, false, "  remora install vim", "--debuglevel 1"},
+		{"dnf", []string{"-e", "1", "install", "vim"}, false, "  remora install vim", "-e 1"},
+		{"dnf", []string{"--disableplugin", "foo", "install", "vim"}, false, "  remora install vim", "--disableplugin foo"},
+		{"dnf", []string{"install", "--enableplugin", "foo", "vim"}, false, "  remora install vim", "--enableplugin foo"},
+		{"dnf", []string{"--disableexcludes", "all", "remove", "vim"}, false, "  remora remove vim", "--disableexcludes all"},
+		{"dnf", []string{"--color", "never", "install", "vim"}, false, "  remora install vim", "--color never"},
+		{"dnf", []string{"--rpmverbosity", "debug", "install", "vim"}, false, "  remora install vim", "--rpmverbosity debug"},
+		{"dnf", []string{"-x", "foo", "install", "vim"}, false, "  remora install vim", "-x foo"},
+		{"zypper", []string{"--from", "myrepo", "in", "vim"}, false, "  remora install vim", "--from myrepo"},
+		{"zypper", []string{"in", "--plus-repo", "http://x/y", "vim"}, false, "  remora install vim", "--plus-repo http://x/y"},
+		{"zypper", []string{"--userdata", "u1", "in", "vim"}, false, "  remora install vim", "--userdata u1"},
+		{"zypper", []string{"in", "--priority", "50", "vim"}, false, "  remora install vim", "--priority 50"},
+		{"apk", []string{"-A", "x86_64", "add", "vim"}, false, "  remora install vim", "-A x86_64"},
+		{"apk", []string{"--arch", "x86_64", "add", "vim"}, false, "  remora install vim", "--arch x86_64"},
+		{"apk", []string{"--cache-dir", "/c", "add", "vim"}, false, "  remora install vim", "--cache-dir /c"},
+		{"apk", []string{"add", "--wait", "10", "vim"}, false, "  remora install vim", "--wait 10"},
+		// Value options the families added later (dnf5, dnf4, apt 3.x,
+		// zypper), before and after the subcommand, so that no value leaks
+		// into the package list.
+		{"dnf", []string{"--enable-repo", "foo", "install", "vim"}, false, "  remora install vim", "--enable-repo foo"},
+		{"dnf", []string{"install", "--enable-repo", "foo", "vim"}, false, "  remora install vim", "--enable-repo foo"},
+		{"dnf", []string{"--disable-repo", "foo", "install", "vim"}, false, "  remora install vim", "--disable-repo foo"},
+		{"dnf", []string{"install", "--disable-repo", "foo", "vim"}, false, "  remora install vim", "--disable-repo foo"},
+		{"dnf", []string{"--enable-plugin", "x", "install", "vim"}, false, "  remora install vim", "--enable-plugin x"},
+		{"dnf", []string{"install", "--enable-plugin", "x", "vim"}, false, "  remora install vim", "--enable-plugin x"},
+		{"dnf", []string{"--disable-plugin", "x", "install", "vim"}, false, "  remora install vim", "--disable-plugin x"},
+		{"dnf", []string{"install", "--disable-plugin", "x", "vim"}, false, "  remora install vim", "--disable-plugin x"},
+		{"dnf", []string{"--setvar", "a=b", "install", "vim"}, false, "  remora install vim", "--setvar a=b"},
+		{"dnf", []string{"install", "--setvar", "a=b", "vim"}, false, "  remora install vim", "--setvar a=b"},
+		{"dnf", []string{"--releasever-major", "9", "install", "vim"}, false, "  remora install vim", "--releasever-major 9"},
+		{"dnf", []string{"install", "--releasever-minor", "2", "vim"}, false, "  remora install vim", "--releasever-minor 2"},
+		{"dnf", []string{"--allow-vendor-change-to", "V", "install", "vim"}, false, "  remora install vim", "--allow-vendor-change-to V"},
+		{"dnf", []string{"install", "--with-vendor-policy", "P", "vim"}, false, "  remora install vim", "--with-vendor-policy P"},
+		{"dnf", []string{"-R", "5", "install", "vim"}, false, "  remora install vim", "-R 5"},
+		{"dnf", []string{"install", "-R", "5", "vim"}, false, "  remora install vim", "-R 5"},
+		{"dnf", []string{"--randomwait", "5", "install", "vim"}, false, "  remora install vim", "--randomwait 5"},
+		{"dnf", []string{"install", "--randomwait", "5", "vim"}, false, "  remora install vim", "--randomwait 5"},
+		{"apt", []string{"--solver", "3.0", "install", "vim"}, false, "  remora install vim", "--solver 3.0"},
+		{"apt", []string{"install", "--solver", "3.0", "vim"}, false, "  remora install vim", "--solver 3.0"},
+		{"apt", []string{"-S", "20220102T030405Z", "install", "vim"}, false, "  remora install vim", "-S 20220102T030405Z"},
+		{"apt", []string{"install", "--snapshot", "20220102T030405Z", "vim"}, false, "  remora install vim", "--snapshot 20220102T030405Z"},
+		{"apt", []string{"install", "--comment", "why", "vim"}, false, "  remora install vim", "--comment why"},
+		{"zypper", []string{"-p", "http://x", "install", "vim"}, false, "  remora install vim", "-p http://x"},
+		{"zypper", []string{"in", "-p", "http://x", "vim"}, false, "  remora install vim", "-p http://x"},
+		{"zypper", []string{"--plus-repo", "http://x", "in", "vim"}, false, "  remora install vim", "--plus-repo http://x"},
+		{"zypper", []string{"-s", "11", "in", "vim"}, false, "  remora install vim", "-s 11"},
+		{"zypper", []string{"in", "--download", "in-advance", "vim"}, false, "  remora install vim", "--download in-advance"},
+		{"apk", []string{"--repository-config", "/etc/r", "add", "vim"}, false, "  remora install vim", "--repository-config /etc/r"},
+		// zypper reads some letters by side: `-C` is `--cache-dir DIR` before
+		// the subcommand and the boolean `--capability` after it, and `-D`
+		// is `--reposd-dir DIR` before it and the read-only `--dry-run`
+		// after it. `-t` is `--terse` before it and `--type TYPE` after it.
+		{"zypper", []string{"in", "-C", "vim"}, false, "  remora install vim", "-C"},
+		{"zypper", []string{"remove", "-R", "vim"}, false, "  remora remove vim", "-R"},
+		{"zypper", []string{"-R", "/root", "in", "vim"}, false, "  remora install vim", "-R /root"},
+		{"zypper", []string{"-D", "/etc/zypp/r.d", "in", "vim"}, false, "  remora install vim", "-D /etc/zypp/r.d"},
+		{"zypper", []string{"-t", "in", "vim"}, false, "  remora install vim", "-t"},
+		{"zypper", []string{"in", "-r", "myrepo", "vim"}, false, "  remora install vim", "-r myrepo"},
+		// Bundled short flags: a read-only letter anywhere in the bundle
+		// passes through, a value letter takes the next word, and a bundle
+		// of -y/-q only is silent.
+		{"apt", []string{"-sy", "install", "vim"}, true, "", ""},
+		{"apt", []string{"-qs", "install", "vim"}, true, "", ""},
+		{"apt", []string{"install", "-ys", "vim"}, true, "", ""},
+		{"apt", []string{"-yqs", "install", "vim"}, true, "", ""},
+		{"apt", []string{"-yd", "install", "vim"}, true, "", ""},
+		{"apk", []string{"-qs", "add", "vim"}, true, "", ""},
+		{"zypper", []string{"in", "-nD", "vim"}, true, "", ""},
+		{"dnf", []string{"-yh"}, true, "", ""},
+		{"apt", []string{"-yq", "install", "vim"}, false, "  remora install vim", ""},
+		{"apt", []string{"-qqy", "install", "vim"}, false, "  remora install vim", ""},
+		{"apt", []string{"-yt", "bookworm", "install", "vim"}, false, "  remora install vim", "-yt bookworm"},
+		{"apt", []string{"install", "-yt", "bookworm", "vim"}, false, "  remora install vim", "-yt bookworm"},
+		{"apt", []string{"-ytbookworm", "install", "vim"}, false, "  remora install vim", "-ytbookworm"},
+		{"dnf", []string{"-yd", "1", "install", "vim"}, false, "  remora install vim", "-yd 1"},
+		{"dnf", []string{"-yC", "install", "vim"}, false, "  remora install vim", "-yC"},
+		// The bundled letter after a value letter is part of the value.
+		{"apt", []string{"-os", "install", "vim"}, false, "  remora install vim", "-os"},
+		// A lone dash is dropped, not passed as a package name.
+		{"apt", []string{"install", "-", "vim"}, false, "  remora install vim", "-"},
+		// `--` ends option parsing.
+		{"apt", []string{"install", "--", "-x", "vim"}, false, "  remora install vim", "-x"},
+		{"apt", []string{"--", "install", "vim"}, false, "  remora install vim", ""},
+		// Read-only calls reach the real binary.
+		{"dnf", []string{"search", "vim"}, true, "", ""},
+		{"dnf", []string{"-y", "search", "vim"}, true, "", ""},
+		{"dnf", []string{"--version"}, true, "", ""},
+		{"apt", []string{"install", "--help"}, true, "", ""},
+		{"apt", []string{"-h"}, true, "", ""},
+		{"apt", []string{"-t", "bookworm", "search", "vim"}, true, "", ""},
+		{"apt", []string{"-o", "K=V", "show", "vim"}, true, "", ""},
+		// Dry-run and simulate flags are read-only and pass through.
+		{"apt", []string{"install", "-s", "vim"}, true, "", ""},
+		{"apt", []string{"-s", "install", "vim"}, true, "", ""},
+		{"apt", []string{"install", "--simulate", "vim"}, true, "", ""},
+		{"apt", []string{"--dry-run", "install", "vim"}, true, "", ""},
+		{"apt", []string{"install", "--print-uris", "vim"}, true, "", ""},
+		{"dnf", []string{"install", "--assumeno", "vim"}, true, "", ""},
+		{"dnf", []string{"install", "--downloadonly", "vim"}, true, "", ""},
+		{"zypper", []string{"--dry-run", "in", "vim"}, true, "", ""},
+		{"zypper", []string{"in", "-D", "vim"}, true, "", ""},
+		{"apk", []string{"add", "-s", "vim"}, true, "", ""},
+		// A value that looks like a read-only flag is a value, not a flag.
+		{"apt", []string{"install", "-o", "-s", "vim"}, false, "  remora install vim", "-o -s"},
+		// After `--` a dash-leading word is dropped, not passed as a package name.
+		{"apt", []string{"install", "--", "-s", "vim"}, false, "  remora install vim", "-s"},
+	}
+	for _, c := range cases {
+		t.Run(c.pm+" "+strings.Join(c.args, " "), func(t *testing.T) {
+			dir := t.TempDir()
+			script, err := Script(c.pm, c.pm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fake := filepath.Join(dir, "real-"+c.pm)
+			if err := os.WriteFile(fake, []byte("#!/bin/sh\necho REAL:$@\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			paths := "/usr/bin/" + c.pm + " /usr/sbin/" + c.pm + " /sbin/" + c.pm + " /bin/" + c.pm
+			if !strings.Contains(script, paths) {
+				t.Fatalf("shim real-binary search list not found")
+			}
+			script = strings.Replace(script, paths, fake, 1)
+			shimPath := filepath.Join(dir, c.pm)
+			if err := os.WriteFile(shimPath, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(shimPath, c.args...)
+			cmd.Stdin = nil
+			out, err := cmd.CombinedOutput()
+			reached := strings.Contains(string(out), "REAL:")
+			if reached != c.real {
+				t.Fatalf("reached real binary = %v, want %v; output %q", reached, c.real, out)
+			}
+			if c.real {
+				if want := "REAL:" + strings.Join(c.args, " "); !strings.Contains(string(out), want) {
+					t.Fatalf("real binary args: got %q, want %q", out, want)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("intercepted call should exit non-zero when not confirmed")
+			}
+			if !slices.Contains(strings.Split(string(out), "\n"), c.suggests) {
+				t.Fatalf("want suggestion line %q, got %q", c.suggests, out)
+			}
+			hasNotice := strings.Contains(string(out), "these are not passed on:")
+			if (c.notice != "") != hasNotice {
+				t.Fatalf("dropped-options notice present = %v, want %v; output %q", hasNotice, c.notice != "", out)
+			}
+			if c.notice != "" && !strings.Contains(string(out), c.notice) {
+				t.Fatalf("notice should mention %q, got %q", c.notice, out)
+			}
+		})
+	}
+}
+
+// TestShimValueOptionsStayOutOfPackages runs every value option a scanSpec
+// lists, before and after the subcommand, and checks that the value neither
+// hides the subcommand nor reaches remora as a package name. A new entry in a
+// list is covered without a new table row.
+func TestShimValueOptionsStayOutOfPackages(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	install := map[string]string{"dnf": "install", "zypper": "install", "apt": "install", "apk": "add"}
+	for _, pm := range []string{"dnf", "zypper", "apt", "apk"} {
+		dir := t.TempDir()
+		script, err := Script(pm, pm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake := filepath.Join(dir, "real-"+pm)
+		if err := os.WriteFile(fake, []byte("#!/bin/sh\necho REAL:$@\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		script = strings.Replace(script, "/usr/bin/"+pm+" /usr/sbin/"+pm+" /sbin/"+pm+" /bin/"+pm, fake, 1)
+		shimPath := filepath.Join(dir, pm)
+		if err := os.WriteFile(shimPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		spec := scanSpecs[pm]
+		opts := strings.Split(spec.valueLong, "|")
+		for _, group := range []string{spec.valueShort, spec.valueShortBefore, spec.valueShortAfter} {
+			for _, l := range strings.Split(group, "|") {
+				if l != "" {
+					opts = append(opts, "-"+l)
+				}
+			}
+		}
+		for _, opt := range opts {
+			for _, before := range []bool{true, false} {
+				pos := "after"
+				if before {
+					pos = "before"
+				}
+				// A short letter that only takes a value on one side of the
+				// subcommand is not asserted on the other.
+				if len(opt) == 2 && !sideTakesValue(spec, opt[1:], before) {
+					continue
+				}
+				args := []string{opt, "VALUE", install[pm], "vim"}
+				if !before {
+					args = []string{install[pm], opt, "VALUE", "vim"}
+				}
+				t.Run(pm+" "+pos+" "+opt, func(t *testing.T) {
+					out, err := exec.Command(shimPath, args...).CombinedOutput()
+					if err == nil || strings.Contains(string(out), "REAL:") {
+						t.Fatalf("%v should be intercepted, got %q err=%v", args, out, err)
+					}
+					want := "  remora install vim"
+					if !slices.Contains(strings.Split(string(out), "\n"), want) {
+						t.Fatalf("%v: want suggestion %q, got %q", args, want, out)
+					}
+				})
+			}
+		}
+	}
+}
+
+// sideTakesValue reports whether the short option letter takes a value on
+// one side of the subcommand.
+func sideTakesValue(s scanSpec, letter string, before bool) bool {
+	groups := []string{s.valueShort, s.valueShortAfter}
+	if before {
+		groups = []string{s.valueShort, s.valueShortBefore}
+	}
+	for _, g := range groups {
+		if slices.Contains(strings.Split(g, "|"), letter) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestInstallRemoveRoundTrip(t *testing.T) {

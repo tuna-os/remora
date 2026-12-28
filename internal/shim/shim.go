@@ -58,13 +58,185 @@ func allNames() []string {
 	return result
 }
 
+// scanSpec describes the option syntax of one subcommand-style family.
+// Long options (`--name`) are matched as whole words and short options are
+// matched letter by letter, since short flags bundle (`apt -qs`, `-yt NAME`).
+type scanSpec struct {
+	// valueLong and valueShort list the options that take their value as
+	// the next word (`apt --target-release bookworm`, `apt -t bookworm`),
+	// so that the value is neither read as the subcommand nor passed on as
+	// a package name. A short value letter ends its bundle: the rest of the
+	// word is the value (`-tbookworm`), or the next word when nothing is
+	// left (`-yt bookworm`). `--name=value` is one word and needs no entry.
+	valueLong  string // `|`-separated long options
+	valueShort string // `|`-separated letters
+	// valueShortBefore and valueShortAfter list letters that take a value
+	// only before the subcommand (a global option) or only after it (a
+	// command option), because the same letter means something else on the
+	// other side of it. zypper's `-C` is `--cache-dir DIR` before the
+	// subcommand and the boolean `--capability` after it.
+	valueShortBefore string // `|`-separated letters
+	valueShortAfter  string // `|`-separated letters
+	// readOnlyLong and readOnlyShort list the options that make a call
+	// read-only (help, version, dry run, download only). Such a call works
+	// on a read-only /usr and always passes through to the real binary.
+	readOnlyLong  string
+	readOnlyShort string
+}
+
+// The value lists below come from the tools' own option tables: dnf5
+// (`dnf5 <command> --help`), dnf4 (dnf/cli/option_parser.py), apt
+// (apt-private/private-cmndline.cc), zypper(8) and apk(8) of apk-tools 3.
+var scanSpecs = map[string]scanSpec{
+	"dnf": {
+		valueLong: "--config|--exclude|--excludepkgs|--enablerepo|--disablerepo|--enable-repo|--disable-repo|--repo|--repoid|--setopt|--setvar|" +
+			"--installroot|--releasever|--releasever-major|--releasever-minor|--forcearch|--debuglevel|--errorlevel|--randomwait|" +
+			"--disableplugin|--enableplugin|--disable-plugin|--enable-plugin|--disableexcludes|--disableexcludepkgs|--color|--rpmverbosity|" +
+			"--from-repo|--installed-from-repo|--from-vendor|--comment|--destdir|--downloaddir|--store|--limit|--dump-repo-config|--repofrompath|" +
+			"--advisory|--advisories|--advisory-severities|--bz|--bzs|--cve|--cves|--sec-severity|--secseverity|" +
+			"--allow-vendor-change-to|--allow-vendor-change-from|--allow-vendor-change-for-pkgs|--with-vendor-policy|--disable-vendor-policy-source",
+		valueShort:    "c|x|d|e|R",
+		readOnlyLong:  "--help|--version|--assumeno|--downloadonly|--dry-run",
+		readOnlyShort: "h",
+	},
+	"zypper": {
+		valueLong: "--config|--table-style|--reposd-dir|--servicesd-dir|--cache-dir|--raw-cache-dir|--solv-cache-dir|--pkg-cache-dir|--userdata|" +
+			"--plus-repo|--plus-content|--releasever|--root|--installroot|--solver-focus|" +
+			"--repo|--type|--from|--download|--filter-version-change|--priority",
+		valueShort:       "c|p|s",
+		valueShortBefore: "C|R|D",
+		valueShortAfter:  "r|t",
+		readOnlyLong:     "--help|--version|--dry-run|--download-only",
+		readOnlyShort:    "h|V|D|d",
+	},
+	"apt": {
+		valueLong: "--option|--config-file|--target-release|--default-release|--snapshot|--solver|--planner|--comment|--error-on|" +
+			"--host-architecture|--build-profiles|--with-source|--cli-version",
+		valueShort:    "o|c|t|S|a|P|e",
+		readOnlyLong:  "--help|--version|--simulate|--just-print|--dry-run|--recon|--no-act|--assume-no|--print-uris|--download-only",
+		readOnlyShort: "h|v|s|d",
+	},
+	"apk": {
+		valueLong: "--root|--repository|--repository-config|--virtual|--keys-dir|--repositories-file|--arch|--cache-dir|--cache-max-age|" +
+			"--preupgrade-depends|--progress-fd|--timeout|--uvol-manager|--wait",
+		valueShort:    "p|X|t|A",
+		readOnlyLong:  "--help|--version|--simulate",
+		readOnlyShort: "h|V|s",
+	},
+}
+
+// scanTemplate is the option scan of the subcommand-style shims. The @NAME@
+// placeholders are filled from a scanSpec.
+const scanTemplate = `sub=
+keep=
+dropped=
+opt=
+dd=
+pass=
+i=0
+for a in "$@"; do
+    i=$((i + 1))
+    if [ -n "$opt" ]; then
+        dropped="$dropped $opt $a"
+        opt=
+        continue
+    fi
+    if [ -z "$dd" ]; then
+        case "$a" in
+        --) dd=1; continue ;;
+        @ROLONG@) pass=1; break ;;
+        @VALLONG@) opt=$a; continue ;;
+        --yes|--assumeyes|--assume-yes|--quiet) continue ;;
+        --*) dropped="$dropped $a"; continue ;;
+        -?*)
+            rest=${a#-}
+            noisy=
+            take=
+            while [ -n "$rest" ]; do
+                l=${rest%"${rest#?}"}
+                rest=${rest#?}
+@POSITION@                case "$l" in
+                @ROSHORT@) pass=1; break ;;
+                @VALSHORT@) noisy=1; [ -n "$rest" ] || take=1; break ;;
+                y|q) ;;
+                *) noisy=1 ;;
+                esac
+            done
+            [ -z "$pass" ] || break
+            if [ -n "$take" ]; then
+                opt=$a
+            elif [ -n "$noisy" ]; then
+                dropped="$dropped $a"
+            fi
+            continue ;;
+        esac
+    fi
+    if [ -z "$sub" ]; then sub=$a; else case "$a" in -*) dropped="$dropped $a";; *) keep="$keep $i";; esac; fi
+done
+[ -z "$pass" ] || sub=
+`
+
+// scan renders the shell that finds the subcommand of a subcommand-style
+// tool: the first word that is not an option or an option's value, so
+// `dnf -y install vim` and `apt -t bookworm install vim` are installs. A
+// `--` ends option parsing. It sets:
+//
+//	sub      the subcommand, empty when the call must pass through
+//	keep     the 1-based positions of the words that are package arguments
+//	dropped  the options remora cannot take, for the notice to the user
+func (s scanSpec) scan() string {
+	return strings.NewReplacer(
+		"@POSITION@", s.positionCases(),
+		"@ROLONG@", s.readOnlyLong,
+		"@VALLONG@", s.valueLong,
+		"@ROSHORT@", s.readOnlyShort,
+		"@VALSHORT@", s.valueShort,
+	).Replace(scanTemplate)
+}
+
+// positionCases renders the letters whose meaning depends on which side of
+// the subcommand they are on, or nothing when the family has none. The cases
+// run before the read-only letters, so zypper's `-D` is `--reposd-dir DIR`
+// before the subcommand and the read-only `--dry-run` after it.
+func (s scanSpec) positionCases() string {
+	const take = `noisy=1; [ -n "$rest" ] || take=1; break ;;`
+	var b strings.Builder
+	if s.valueShortBefore != "" {
+		fmt.Fprintf(&b, "                if [ -z \"$sub\" ]; then\n                    case \"$l\" in\n                    %s) %s\n                    esac\n                fi\n", s.valueShortBefore, take)
+	}
+	if s.valueShortAfter != "" {
+		fmt.Fprintf(&b, "                if [ -n \"$sub\" ]; then\n                    case \"$l\" in\n                    %s) %s\n                    esac\n                fi\n", s.valueShortAfter, take)
+	}
+	return b.String()
+}
+
+// keepPackageArgs rebuilds "$@" from the words that scan marked in keep.
+// remora takes package names only, so the subcommand and every option are
+// gone.
+const keepPackageArgs = `n=$#
+i=0
+while [ "$i" -lt "$n" ]; do
+    i=$((i + 1))
+    a=$1
+    shift
+    case " $keep " in
+    *" $i "*) set -- "$@" "$a" ;;
+    esac
+done
+if [ -n "$dropped" ]; then
+    echo "remora does not take options, so these are not passed on:$dropped" >&2
+fi`
+
 // Script renders the shim for one command of a package-manager family.
 func Script(pm, name string) (string, error) {
 	var dispatch string
+	// shiftArgs prepares "$@" for remora once op is known.
+	shiftArgs := "shift"
 	switch pm {
 	case "dnf", "zypper", "apt":
 		// Subcommand-style tools. Map mutating subcommands to remora verbs.
-		dispatch = `case "${1:-}" in
+		shiftArgs = keepPackageArgs
+		dispatch = scanSpecs[pm].scan() + `case "$sub" in
 install|in) op=install ;;
 remove|rm|erase|purge|autoremove) op=remove ;;
 upgrade|update|dist-upgrade|dup) op=build ;;
@@ -89,7 +261,8 @@ esac`
 *) op=install ;;
 esac`
 	case "apk":
-		dispatch = `case "${1:-}" in
+		shiftArgs = keepPackageArgs
+		dispatch = scanSpecs[pm].scan() + `case "$sub" in
 add) op=install ;;
 del) op=remove ;;
 upgrade) op=build ;;
@@ -115,7 +288,7 @@ done
 if [ -z "$op" ]; then
     exec "$real" "$@"
 fi
-shift
+%[3]s
 
 echo "This is a bootc (image-based) system: /usr is read-only, so '%[1]s' cannot change packages here." >&2
 if [ "$op" = build ]; then
@@ -133,7 +306,7 @@ if [ -t 0 ] && [ -t 2 ]; then
     esac
 fi
 exit 1
-`, name, dispatch), nil
+`, name, dispatch, shiftArgs), nil
 }
 
 // Install writes the shims for pm into dir (Dir in production). It refuses
