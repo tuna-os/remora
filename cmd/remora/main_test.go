@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -382,6 +383,30 @@ func TestRemoveAllowsExistingOptionEntries(t *testing.T) {
 	}
 }
 
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() {
+		os.Stdout = origStdout
+	}()
+
+	fn()
+
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, r); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String()
+}
+
 func captureStderr(t *testing.T, fn func()) string {
 	t.Helper()
 	origStderr := os.Stderr
@@ -656,5 +681,133 @@ func TestRunNixWithoutSection(t *testing.T) {
 	}
 	if err := run([]string{"--dir", dir, "--no-build", "remove", "--nix", "helix"}); err != nil {
 		t.Fatalf("remove --nix without a section should be a no-op, got %v", err)
+	}
+}
+
+func TestRunHelpBeforeSubcommandPrintsUsage(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"help", []string{"help"}},
+		{"--help", []string{"--help"}},
+		{"-h", []string{"-h"}},
+		{"--dir then -h", []string{"--dir", dir, "-h"}},
+		{"--dir then --help", []string{"--dir", dir, "--help"}},
+		{"--dir then help", []string{"--dir", dir, "help"}},
+		{"-h before install", []string{"-h", "install"}},
+		{"--help before install", []string{"--help", "install"}},
+		{"help before install", []string{"help", "install"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			out := captureStdout(t, func() { err = run(tc.args) })
+			if err != nil {
+				t.Fatalf("run(%v) = %v, want nil", tc.args, err)
+			}
+			if !strings.Contains(out, "Usage: remora") {
+				t.Fatalf("run(%v) stdout = %q, want usage text", tc.args, out)
+			}
+		})
+	}
+}
+
+func TestRunHelpAfterSubcommandNotTreatedAsHelp(t *testing.T) {
+	const pinnedBase = "quay.io/fedora/fedora-bootc@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	setupDir := func(t *testing.T, pkgs []string) string {
+		t.Helper()
+		dir := t.TempDir()
+		var b strings.Builder
+		b.WriteString("base: quay.io/fedora/fedora-bootc\npackage_manager: dnf\npackages:\n")
+		for _, p := range pkgs {
+			b.WriteString("  - " + p + "\n")
+		}
+		if err := os.WriteFile(manifest.Path(dir), []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := manifest.SaveBase(dir, pinnedBase); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	cases := []struct {
+		name         string
+		initialPkgs  []string
+		cmd          []string
+		wantErr      bool
+		wantInPkg    string
+		wantNotInPkg string
+	}{
+		{"install help", []string{"htop"}, []string{"install", "--no-build", "help"}, false, "help", ""},
+		{"install -h", []string{"htop"}, []string{"install", "--no-build", "-h"}, true, "", ""},
+		{"install --help", []string{"htop"}, []string{"install", "--no-build", "--help"}, true, "", ""},
+		{"remove help", []string{"help", "htop"}, []string{"remove", "--no-build", "help"}, false, "", "help"},
+		{"remove -h", []string{"-h", "htop"}, []string{"remove", "--no-build", "-h"}, false, "", "-h"},
+		{"remove --help", []string{"--help", "htop"}, []string{"remove", "--no-build", "--help"}, false, "", "--help"},
+		{"rebase help", []string{"htop"}, []string{"rebase", "--no-build", "help"}, true, "", ""},
+		{"rebase -h", []string{"htop"}, []string{"rebase", "--no-build", "-h"}, true, "", ""},
+		{"rebase --help", []string{"htop"}, []string{"rebase", "--no-build", "--help"}, true, "", ""},
+	}
+
+	putOnPath(t, "skopeo", "#!/bin/sh\nexit 1\n")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := setupDir(t, tc.initialPkgs)
+			args := append([]string{"--dir", dir}, tc.cmd...)
+			var err error
+			out := captureStdout(t, func() { err = run(args) })
+			if strings.Contains(out, "Usage: remora") {
+				t.Fatalf("run(%v) printed usage:\n%s", args, out)
+			}
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("run(%v) = nil, want error", args)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("run(%v) = %v, want nil", args, err)
+			}
+			m, loadErr := manifest.Load(dir)
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			if tc.wantInPkg != "" && !slices.Contains(m.Packages, tc.wantInPkg) {
+				t.Fatalf("manifest packages = %v, want %q added", m.Packages, tc.wantInPkg)
+			}
+			if tc.wantNotInPkg != "" && slices.Contains(m.Packages, tc.wantNotInPkg) {
+				t.Fatalf("manifest packages = %v, want %q removed", m.Packages, tc.wantNotInPkg)
+			}
+		})
+	}
+}
+
+func TestRunCommandSpecificFlagsRejectedOutsideCommand(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name     string
+		args     []string
+		wantFlag string
+	}{
+		{"install --status", []string{"--dir", dir, "install", "--status", "foo"}, "--status"},
+		{"--status install", []string{"--dir", dir, "--status", "install", "foo"}, "--status"},
+		{"install --clear", []string{"--dir", dir, "install", "--clear"}, "--clear"},
+		{"install --remove", []string{"--dir", dir, "install", "--remove"}, "--remove"},
+		{"remove --apply", []string{"--dir", dir, "remove", "--apply"}, "--apply"},
+		{"install --soft-reboot", []string{"--dir", dir, "install", "--soft-reboot", "auto"}, "--soft-reboot"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := run(tc.args)
+			if err == nil {
+				t.Fatalf("run(%v) = nil, want error naming %s", tc.args, tc.wantFlag)
+			}
+			if !strings.Contains(err.Error(), tc.wantFlag) {
+				t.Fatalf("run(%v) error = %q, want it to name %s", tc.args, err, tc.wantFlag)
+			}
+		})
 	}
 }
