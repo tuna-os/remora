@@ -443,3 +443,73 @@ func TestRemoveIsFamilyIndependent(t *testing.T) {
 		t.Fatalf("remove did not clean every owned family: %v %v", removed, err)
 	}
 }
+
+// TestShimUpgradeDropsArgsForRemoraBuild runs the shims' upgrade path with the
+// arguments users habitually add (`pacman -Syu --noconfirm`, `emerge --update
+// --deep @world`, `dnf upgrade vim`) and answers the prompt. `remora build`
+// takes no arguments, so the shim must call it bare, while install and remove
+// keep theirs.
+func TestShimUpgradeDropsArgsForRemoraBuild(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	cases := []struct {
+		pm   string
+		args []string
+		want string
+	}{
+		{"pacman", []string{"-Syu", "--noconfirm"}, "build"},
+		{"pacman", []string{"-Su", "foo"}, "build"},
+		{"portage", []string{"--update", "--deep", "@world"}, "build"},
+		{"portage", []string{"-uDN", "@world"}, "build"},
+		{"dnf", []string{"upgrade", "vim"}, "build"},
+		{"apt", []string{"dist-upgrade", "-y", "vim"}, "build"},
+		{"zypper", []string{"dup", "vim"}, "build"},
+		{"apk", []string{"upgrade", "vim"}, "build"},
+		{"dnf", []string{"install", "vim"}, "install vim"},
+		{"pacman", []string{"-R", "vim"}, "remove vim"},
+	}
+	for _, c := range cases {
+		t.Run(c.pm+" "+strings.Join(c.args, " "), func(t *testing.T) {
+			dir := t.TempDir()
+			name := c.pm
+			if c.pm == "portage" {
+				name = "emerge"
+			}
+			script, err := Script(c.pm, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Point the shim at a fake real package manager, and skip the
+			// terminal check: the prompt only appears on a terminal.
+			fakeReal := filepath.Join(dir, "real-"+name)
+			if err := os.WriteFile(fakeReal, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			script = strings.Replace(script, "/usr/bin/"+name+" /usr/sbin/"+name+" /sbin/"+name+" /bin/"+name, fakeReal, 1)
+			script = strings.Replace(script, `[ -t 0 ] && [ -t 2 ]`, `true`, 1)
+			shimPath := filepath.Join(dir, name)
+			if err := os.WriteFile(shimPath, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			log := filepath.Join(dir, "remora.log")
+			fake := "#!/bin/sh\necho \"$*\" >> " + log + "\n"
+			if err := os.WriteFile(filepath.Join(dir, "remora"), []byte(fake), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(shimPath, c.args...)
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			cmd.Stdin = strings.NewReader("y\n")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("shim failed: %v\n%s", err, out)
+			}
+			got, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatalf("remora was not called: %v", err)
+			}
+			if strings.TrimSpace(string(got)) != c.want {
+				t.Fatalf("remora called with %q, want %q", strings.TrimSpace(string(got)), c.want)
+			}
+		})
+	}
+}

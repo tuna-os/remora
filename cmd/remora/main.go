@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,6 +99,12 @@ func configureLogging(verbose bool) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
 }
 
+// commands lists every subcommand run dispatches on.
+var commands = []string{
+	"init", "install", "remove", "list", "build", "apply", "upgrade", "rebase",
+	"rollback", "generate", "enable", "disable", "status", "shims",
+}
+
 func run(args []string) error {
 	dir := manifest.DefaultDir
 	noBuild := false
@@ -141,8 +148,13 @@ func run(args []string) error {
 		case "--verbose":
 			verbose = true
 		case "-h", "--help", "help":
-			fmt.Println(usage)
-			return nil
+			// Only treat help/-h/--help as a help request before a subcommand
+			// is known; after that, e.g. `install help`, pass it through as an arg.
+			if len(rest) == 0 {
+				fmt.Println(usage)
+				return nil
+			}
+			rest = append(rest, args[i])
 		default:
 			rest = append(rest, args[i])
 		}
@@ -153,8 +165,33 @@ func run(args []string) error {
 		return nil
 	}
 	cmd, cmdArgs := rest[0], rest[1:]
-	if nixFlag && cmd != "install" && cmd != "remove" {
-		return fmt.Errorf("--nix only applies to install and remove")
+	// An unknown command is the more useful error than a misplaced flag.
+	if !slices.Contains(commands, cmd) {
+		return fmt.Errorf("unknown command %q (see remora --help)", cmd)
+	}
+	for _, fc := range []struct {
+		set  bool
+		msg  string
+		cmds []string
+	}{
+		{noBuild, "--no-build only applies to install, remove, upgrade and rebase", []string{"install", "remove", "upgrade", "rebase"}},
+		{nixFlag, "--nix only applies to install and remove", []string{"install", "remove"}},
+		{removeFlag, "--remove only applies to shims", []string{"shims"}},
+		{clearFlag, "--clear only applies to rollback", []string{"rollback"}},
+		{statusFlag, "--status only applies to rollback", []string{"rollback"}},
+		{applyFlag, "--apply only applies to apply", []string{"apply"}},
+		{softReboot != "", "--soft-reboot only applies to apply", []string{"apply"}},
+	} {
+		if fc.set && !slices.Contains(fc.cmds, cmd) {
+			return errors.New(fc.msg)
+		}
+	}
+
+	switch cmd {
+	case "init", "list", "build", "apply", "upgrade", "generate", "enable", "disable", "status", "shims":
+		if len(cmdArgs) > 0 {
+			return fmt.Errorf("%s takes no arguments", cmd)
+		}
 	}
 
 	switch cmd {
@@ -188,6 +225,7 @@ func run(args []string) error {
 	case "shims":
 		return cmdShims(dir, removeFlag)
 	default:
+		// Unreachable: commands lists every case above.
 		return fmt.Errorf("unknown command %q (see remora --help)", cmd)
 	}
 }
