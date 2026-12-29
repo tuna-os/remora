@@ -177,6 +177,13 @@ func run(args []string) error {
 	}
 
 	switch cmd {
+	case "init", "list", "build", "apply", "upgrade", "generate", "enable", "disable", "status", "shims":
+		if len(cmdArgs) > 0 {
+			return fmt.Errorf("%s takes no arguments", cmd)
+		}
+	}
+
+	switch cmd {
 	case "init":
 		return cmdInit(dir)
 	case "install":

@@ -811,3 +811,117 @@ func TestRunCommandSpecificFlagsRejectedOutsideCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestRunNoArgCommandsRejectExtraArgs(t *testing.T) {
+	const pinnedBase = "quay.io/fedora/fedora-bootc@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+	type setupKind int
+	const (
+		setupEmpty setupKind = iota
+		setupPinnedManifest
+		setupUnpinnedManifest
+		setupBogusPMManifest
+	)
+
+	cases := []struct {
+		name      string
+		setup     setupKind
+		cmd       []string
+		wantInErr string
+	}{
+		{"init help", setupEmpty, []string{"init", "help"}, "init takes no arguments"},
+		{"init -h", setupEmpty, []string{"init", "-h"}, "init takes no arguments"},
+		{"init --help", setupEmpty, []string{"init", "--help"}, "init takes no arguments"},
+		{"init extra", setupEmpty, []string{"init", "foo"}, "init takes no arguments"},
+		{"list help", setupPinnedManifest, []string{"list", "help"}, "list takes no arguments"},
+		{"list -h", setupPinnedManifest, []string{"list", "-h"}, "list takes no arguments"},
+		{"list --help", setupPinnedManifest, []string{"list", "--help"}, "list takes no arguments"},
+		{"list extra", setupPinnedManifest, []string{"list", "foo"}, "list takes no arguments"},
+		{"build help", setupPinnedManifest, []string{"build", "help"}, "build takes no arguments"},
+		{"build -h", setupPinnedManifest, []string{"build", "-h"}, "build takes no arguments"},
+		{"build --help", setupPinnedManifest, []string{"build", "--help"}, "build takes no arguments"},
+		{"build extra", setupPinnedManifest, []string{"build", "foo"}, "build takes no arguments"},
+		{"apply help", setupPinnedManifest, []string{"apply", "help"}, "apply takes no arguments"},
+		{"apply -h", setupPinnedManifest, []string{"apply", "-h"}, "apply takes no arguments"},
+		{"apply --help", setupPinnedManifest, []string{"apply", "--help"}, "apply takes no arguments"},
+		{"apply --apply -h", setupPinnedManifest, []string{"apply", "--apply", "-h"}, "apply takes no arguments"},
+		{"apply extra", setupPinnedManifest, []string{"apply", "foo"}, "apply takes no arguments"},
+		{"upgrade help", setupUnpinnedManifest, []string{"upgrade", "help"}, "upgrade takes no arguments"},
+		{"upgrade -h", setupUnpinnedManifest, []string{"upgrade", "-h"}, "upgrade takes no arguments"},
+		{"upgrade --help", setupUnpinnedManifest, []string{"upgrade", "--help"}, "upgrade takes no arguments"},
+		{"upgrade extra", setupUnpinnedManifest, []string{"upgrade", "foo"}, "upgrade takes no arguments"},
+		{"generate help", setupPinnedManifest, []string{"generate", "help"}, "generate takes no arguments"},
+		{"generate -h", setupPinnedManifest, []string{"generate", "-h"}, "generate takes no arguments"},
+		{"generate --help", setupPinnedManifest, []string{"generate", "--help"}, "generate takes no arguments"},
+		{"generate extra", setupPinnedManifest, []string{"generate", "foo"}, "generate takes no arguments"},
+		{"enable help", setupEmpty, []string{"enable", "help"}, "enable takes no arguments"},
+		{"enable -h", setupEmpty, []string{"enable", "-h"}, "enable takes no arguments"},
+		{"enable --help", setupEmpty, []string{"enable", "--help"}, "enable takes no arguments"},
+		{"enable extra", setupEmpty, []string{"enable", "foo"}, "enable takes no arguments"},
+		{"disable help", setupEmpty, []string{"disable", "help"}, "disable takes no arguments"},
+		{"disable -h", setupEmpty, []string{"disable", "-h"}, "disable takes no arguments"},
+		{"disable --help", setupEmpty, []string{"disable", "--help"}, "disable takes no arguments"},
+		{"disable extra", setupEmpty, []string{"disable", "foo"}, "disable takes no arguments"},
+		{"status help", setupPinnedManifest, []string{"status", "help"}, "status takes no arguments"},
+		{"status -h", setupPinnedManifest, []string{"status", "-h"}, "status takes no arguments"},
+		{"status --help", setupPinnedManifest, []string{"status", "--help"}, "status takes no arguments"},
+		{"status extra", setupPinnedManifest, []string{"status", "foo"}, "status takes no arguments"},
+		{"shims help", setupBogusPMManifest, []string{"shims", "help"}, "shims takes no arguments"},
+		{"shims -h", setupBogusPMManifest, []string{"shims", "-h"}, "shims takes no arguments"},
+		{"shims --help", setupBogusPMManifest, []string{"shims", "--help"}, "shims takes no arguments"},
+		{"shims --remove --help", setupBogusPMManifest, []string{"shims", "--remove", "--help"}, "shims takes no arguments"},
+		{"shims extra", setupBogusPMManifest, []string{"shims", "foo"}, "shims takes no arguments"},
+		{"rollback help", setupPinnedManifest, []string{"rollback", "help"}, "rollback takes no positional arguments"},
+		{"rollback -h", setupPinnedManifest, []string{"rollback", "-h"}, "rollback takes no positional arguments"},
+		{"rollback --help", setupPinnedManifest, []string{"rollback", "--help"}, "rollback takes no positional arguments"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			switch tc.setup {
+			case setupPinnedManifest:
+				if err := os.WriteFile(manifest.Path(dir), []byte("base: quay.io/fedora/fedora-bootc\npackage_manager: dnf\npackages: [htop]\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := manifest.SaveBase(dir, pinnedBase); err != nil {
+					t.Fatal(err)
+				}
+			case setupUnpinnedManifest:
+				if err := os.WriteFile(manifest.Path(dir), []byte("base: quay.io/fedora/fedora-bootc:latest\npackage_manager: dnf\npackages: [htop]\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			case setupBogusPMManifest:
+				if err := os.WriteFile(manifest.Path(dir), []byte("package_manager: bogus\npackages: []\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			callsLog := filepath.Join(t.TempDir(), "calls.log")
+			for _, tool := range []string{"systemctl", "podman", "bootc", "skopeo"} {
+				putOnPath(t, tool, "#!/bin/sh\necho \""+tool+" $*\" >> "+callsLog+"\nexit 1\n")
+			}
+
+			args := append([]string{"--dir", dir}, tc.cmd...)
+			var err error
+			out := captureStdout(t, func() { err = run(args) })
+			if err == nil || !strings.Contains(err.Error(), tc.wantInErr) {
+				t.Fatalf("run(%v) = %v, want error containing %q", args, err, tc.wantInErr)
+			}
+			if out != "" {
+				t.Fatalf("run(%v) wrote unexpected stdout:\n%s", args, out)
+			}
+			if tc.setup == setupEmpty {
+				if _, statErr := os.Stat(manifest.Path(dir)); !os.IsNotExist(statErr) {
+					t.Fatalf("run(%v) created manifest unexpectedly", args)
+				}
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "Containerfile")); !os.IsNotExist(statErr) {
+				t.Fatalf("run(%v) generated Containerfile unexpectedly", args)
+			}
+			if calls, _ := os.ReadFile(callsLog); len(calls) > 0 {
+				t.Fatalf("run(%v) invoked host tools:\n%s", args, calls)
+			}
+		})
+	}
+}
