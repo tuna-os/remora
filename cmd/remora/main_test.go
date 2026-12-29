@@ -798,6 +798,12 @@ func TestRunCommandSpecificFlagsRejectedOutsideCommand(t *testing.T) {
 		{"install --remove", []string{"--dir", dir, "install", "--remove"}, "--remove"},
 		{"remove --apply", []string{"--dir", dir, "remove", "--apply"}, "--apply"},
 		{"install --soft-reboot", []string{"--dir", dir, "install", "--soft-reboot", "auto"}, "--soft-reboot"},
+		{"build --no-build", []string{"--dir", dir, "build", "--no-build"}, "--no-build"},
+		{"--no-build build", []string{"--dir", dir, "--no-build", "build"}, "--no-build"},
+		{"apply --no-build", []string{"--dir", dir, "apply", "--no-build"}, "--no-build"},
+		{"list --no-build", []string{"--dir", dir, "list", "--no-build"}, "--no-build"},
+		{"status --no-build", []string{"--dir", dir, "status", "--no-build"}, "--no-build"},
+		{"generate --no-build", []string{"--dir", dir, "generate", "--no-build"}, "--no-build"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

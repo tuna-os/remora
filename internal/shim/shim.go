@@ -289,6 +289,11 @@ if [ -z "$op" ]; then
     exec "$real" "$@"
 fi
 %[3]s
+if [ "$op" = build ]; then
+    # remora build takes no arguments. Whatever the user passed to the
+    # package manager (--noconfirm, @world, package names) means nothing to it.
+    set --
+fi
 
 echo "This is a bootc (image-based) system: /usr is read-only, so '%[1]s' cannot change packages here." >&2
 if [ "$op" = build ]; then
