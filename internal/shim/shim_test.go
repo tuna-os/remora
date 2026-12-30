@@ -236,24 +236,54 @@ func TestShimLeadingOptions(t *testing.T) {
 		{"apt", []string{"install", "-o", "-s", "vim"}, false, "  remora install vim", "-o -s"},
 		// After `--` a dash-leading word is dropped, not passed as a package name.
 		{"apt", []string{"install", "--", "-s", "vim"}, false, "  remora install vim", "-s"},
+		// pacman and emerge: only package names reach remora.
+		{"portage", []string{"vim", "--ask", "htop"}, false, "  remora install vim htop", "--ask"},
+		{"portage", []string{"--unmerge", "vim", "-q"}, false, "  remora remove vim", ""},
+		// Values of options, required or optional, are not package names.
+		{"portage", []string{"vim", "--exclude", "foo"}, false, "  remora install vim", "--exclude foo"},
+		{"portage", []string{"vim", "-X", "foo"}, false, "  remora install vim", "-X foo"},
+		{"portage", []string{"vim", "--jobs", "4", "--ask", "n"}, false, "  remora install vim", "--jobs 4 --ask n"},
+		{"portage", []string{"-C", "--deep", "2", "vim"}, false, "  remora remove vim", "--deep 2"},
+		{"pacman", []string{"-S", "--ignore", "foo", "vim"}, false, "  remora install vim", "--ignore foo"},
+		{"pacman", []string{"-S", "-b", "/db", "vim"}, false, "  remora install vim", "-b /db"},
+		{"pacman", []string{"-R", "--root", "/mnt", "vim"}, false, "  remora remove vim", "--root /mnt"},
+		// "-s" is recursive for -R and a search for -S.
+		{"pacman", []string{"-R", "-s", "vim"}, false, "  remora remove vim", "-s"},
+		{"pacman", []string{"-S", "-s", "vim"}, true, "", ""},
+		{"pacman", []string{"-S", "--info", "vim"}, true, "", ""},
+		// Pretend, print, help and fetch-only calls reach the real binary.
+		{"portage", []string{"vim", "--pretend"}, true, "", ""},
+		{"portage", []string{"vim", "-avp"}, true, "", ""},
+		{"portage", []string{"-C", "vim", "-p"}, true, "", ""},
+		{"portage", []string{"--update", "--pretend", "@world"}, true, "", ""},
+		{"portage", []string{"vim", "--help"}, true, "", ""},
+		{"portage", []string{"vim", "--fetchonly"}, true, "", ""},
+		// A later action is not an install.
+		{"portage", []string{"vim", "--unmerge"}, true, "", ""},
+		{"pacman", []string{"-S", "-p", "vim"}, true, "", ""},
+		{"pacman", []string{"-S", "vim", "--print"}, true, "", ""},
+		{"pacman", []string{"-R", "--print-format=%n", "vim"}, true, "", ""},
+		{"pacman", []string{"-Syu", "--print"}, true, "", ""},
+		{"pacman", []string{"-S", "-h"}, true, "", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.pm+" "+strings.Join(c.args, " "), func(t *testing.T) {
 			dir := t.TempDir()
-			script, err := Script(c.pm, c.pm)
+			name := names(c.pm)[0]
+			script, err := Script(c.pm, name)
 			if err != nil {
 				t.Fatal(err)
 			}
-			fake := filepath.Join(dir, "real-"+c.pm)
+			fake := filepath.Join(dir, "real-"+name)
 			if err := os.WriteFile(fake, []byte("#!/bin/sh\necho REAL:$@\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			paths := "/usr/bin/" + c.pm + " /usr/sbin/" + c.pm + " /sbin/" + c.pm + " /bin/" + c.pm
+			paths := "/usr/bin/" + name + " /usr/sbin/" + name + " /sbin/" + name + " /bin/" + name
 			if !strings.Contains(script, paths) {
 				t.Fatalf("shim real-binary search list not found")
 			}
 			script = strings.Replace(script, paths, fake, 1)
-			shimPath := filepath.Join(dir, c.pm)
+			shimPath := filepath.Join(dir, name)
 			if err := os.WriteFile(shimPath, []byte(script), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -468,6 +498,11 @@ func TestShimUpgradeDropsArgsForRemoraBuild(t *testing.T) {
 		{"apk", []string{"upgrade", "vim"}, "build"},
 		{"dnf", []string{"install", "vim"}, "install vim"},
 		{"pacman", []string{"-R", "vim"}, "remove vim"},
+		{"pacman", []string{"-S", "--noconfirm", "vim"}, "install vim"},
+		{"pacman", []string{"-S", "--needed", "vim"}, "install vim"},
+		{"portage", []string{"vim"}, "install vim"},
+		{"portage", []string{"vim", "htop"}, "install vim htop"},
+		{"portage", []string{"-C", "--ask", "vim"}, "remove vim"},
 	}
 	for _, c := range cases {
 		t.Run(c.pm+" "+strings.Join(c.args, " "), func(t *testing.T) {
