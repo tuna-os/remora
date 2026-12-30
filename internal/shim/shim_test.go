@@ -247,6 +247,11 @@ func TestShimLeadingOptions(t *testing.T) {
 		{"pacman", []string{"-S", "--ignore", "foo", "vim"}, false, "  remora install vim", "--ignore foo"},
 		{"pacman", []string{"-S", "-b", "/db", "vim"}, false, "  remora install vim", "-b /db"},
 		{"pacman", []string{"-R", "--root", "/mnt", "vim"}, false, "  remora remove vim", "--root /mnt"},
+		{"portage", []string{"vim", "--circular-deps-report", "json"}, false, "  remora install vim", "--circular-deps-report json"},
+		{"portage", []string{"vim", "--circular-deps-report", "text"}, false, "  remora install vim", "--circular-deps-report text"},
+		// "text" and "json" are package names after any other option.
+		{"portage", []string{"--ask", "json", "text"}, true, "", ""},
+		{"portage", []string{"vim", "--ask", "json"}, false, "  remora install vim json", "--ask"},
 		// "-s" is recursive for -R and a search for -S.
 		{"pacman", []string{"-R", "-s", "vim"}, false, "  remora remove vim", "-s"},
 		{"pacman", []string{"-S", "-s", "vim"}, true, "", ""},
@@ -260,6 +265,24 @@ func TestShimLeadingOptions(t *testing.T) {
 		{"portage", []string{"vim", "--fetchonly"}, true, "", ""},
 		// A later action is not an install.
 		{"portage", []string{"vim", "--unmerge"}, true, "", ""},
+		{"portage", []string{"vim", "--clean"}, true, "", ""},
+		{"portage", []string{"vim", "--status"}, true, "", ""},
+		{"portage", []string{"vim", "--sync"}, true, "", ""},
+		// --deselect (-W) is an action unless another one is given or its
+		// value is "n".
+		{"portage", []string{"vim", "--deselect"}, true, "", ""},
+		{"portage", []string{"vim", "--deselect", "y"}, true, "", ""},
+		{"portage", []string{"vim", "--deselect=y"}, true, "", ""},
+		{"portage", []string{"vim", "-vW"}, true, "", ""},
+		{"portage", []string{"vim", "--deselect", "n"}, false, "  remora install vim", "--deselect n"},
+		{"portage", []string{"vim", "--deselect=n"}, false, "  remora install vim", "--deselect=n"},
+		{"portage", []string{"vim", "-W", "n"}, false, "  remora install vim", "-W n"},
+		{"portage", []string{"-C", "--deselect", "vim"}, false, "  remora remove vim", "--deselect"},
+		{"portage", []string{"-C", "-W", "y", "vim"}, false, "  remora remove vim", "-W y"},
+		// Without a package there is no install to suggest.
+		{"pacman", []string{"-Sy"}, true, "", ""},
+		{"pacman", []string{"-S", "-y"}, true, "", ""},
+		{"pacman", []string{"-S", "--refresh", "--noconfirm"}, true, "", ""},
 		{"pacman", []string{"-S", "-p", "vim"}, true, "", ""},
 		{"pacman", []string{"-S", "vim", "--print"}, true, "", ""},
 		{"pacman", []string{"-R", "--print-format=%n", "vim"}, true, "", ""},
@@ -490,6 +513,15 @@ func TestShimUpgradeDropsArgsForRemoraBuild(t *testing.T) {
 	}{
 		{"pacman", []string{"-Syu", "--noconfirm"}, "build"},
 		{"pacman", []string{"-Su", "foo"}, "build"},
+		{"pacman", []string{"-S", "-u"}, "build"},
+		{"pacman", []string{"-S", "-yu"}, "build"},
+		{"pacman", []string{"-S", "--sysupgrade"}, "build"},
+		{"pacman", []string{"-Sy", "-u", "--noconfirm"}, "build"},
+		{"pacman", []string{"-S", "--refresh", "--sysupgrade", "vim"}, "build"},
+		{"pacman", []string{"-S", "-uy", "vim"}, "build"},
+		// "-u" is --unneeded for a removal.
+		{"pacman", []string{"-R", "-u", "vim"}, "remove vim"},
+		{"portage", []string{"--sync"}, "build"},
 		{"portage", []string{"--update", "--deep", "@world"}, "build"},
 		{"portage", []string{"-uDN", "@world"}, "build"},
 		{"dnf", []string{"upgrade", "vim"}, "build"},

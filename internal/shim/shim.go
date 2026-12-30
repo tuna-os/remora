@@ -89,6 +89,12 @@ type scanSpec struct {
 	// optionalValues marks a tool whose options may take a `y`, `n`, `rdeps`
 	// or numeric value as the next word (`emerge --ask n`, `-j 4`).
 	optionalValues bool
+	// markLong and markShort are case arms, for long options and for bundled
+	// letters, that set the variable mark, which the family's dispatch reads
+	// afterwards.
+	mark      string
+	markLong  string
+	markShort string
 }
 
 // The value lists below come from the tools' own option tables: dnf5
@@ -136,6 +142,9 @@ var scanSpecs = map[string]scanSpec{
 	"pacman-install": {
 		valueLong:     pacmanValueLong,
 		valueShort:    "b|r",
+		mark:          "upgrade",
+		markLong:      `--sysupgrade) upgrade=1; continue ;;`,
+		markShort:     `u) upgrade=1; noisy=1 ;;`,
 		readOnlyLong:  "--help|--version|--print|--print-format|--print-format=*|--downloadonly|--search|--info|--list|--groups|--clean",
 		readOnlyShort: "h|V|p|w|s|i|l|g|c",
 		flagStyle:     true,
@@ -148,7 +157,8 @@ var scanSpecs = map[string]scanSpec{
 		flagStyle:     true,
 	},
 	// Besides the read-only options, portage lists the other actions, so that
-	// `emerge vim --unmerge` is not offered as an install.
+	// `emerge vim --unmerge` is not offered as an install. `--deselect` (`-W`)
+	// is only marked: it is an action of its own unless the call is a removal.
 	"portage": {
 		valueLong: "--accept-properties|--accept-restrict|--autounmask-backtrack|--autounmask-license|--autounmask-use|--backtrack|" +
 			"--buildpkg-exclude|--color|--complete-graph-if-new-use|--complete-graph-if-new-ver|--config-root|--dynamic-deps|--exclude|" +
@@ -158,9 +168,12 @@ var scanSpecs = map[string]scanSpec{
 			"--reinstall-atoms|--root|--search-index|--search-similarity|--sync-submodule|--sysroot|--usepkg-exclude|--usepkg-include|" +
 			"--useoldpkg-atoms|--with-bdeps|--with-bdeps-auto",
 		valueShort: "X",
-		readOnlyLong: "--help|--version|--pretend|--fetchonly|--fetch-all-uri|--check-news|--config|--depclean|--info|--list-sets|" +
-			"--metadata|--moo|--prune|--rage-clean|--regen|--resume|--search|--searchdesc|--unmerge",
-		readOnlyShort:  "h|V|p|f|F|c|C|P|r|s|S|W",
+		readOnlyLong: "--help|--version|--pretend|--fetchonly|--fetch-all-uri|--check-news|--clean|--config|--depclean|--info|--list-sets|" +
+			"--metadata|--moo|--prune|--rage-clean|--regen|--resume|--search|--searchdesc|--status|--sync|--unmerge",
+		readOnlyShort:  "h|V|p|f|F|c|C|P|r|s|S",
+		mark:           "deselect",
+		markLong:       `--deselect|--deselect=y) deselect=1; dropped="$dropped $a"; continue ;;`,
+		markShort:      `W) deselect=1; noisy=1 ;;`,
 		flagStyle:      true,
 		optionalValues: true,
 	},
@@ -177,7 +190,7 @@ dropped=
 opt=
 dd=
 pass=
-@PREV@i=0
+@MARK@@PREV@i=0
 for a in "$@"; do
     i=$((i + 1))
 @SKIPOP@    if [ -n "$opt" ]; then
@@ -191,6 +204,7 @@ for a in "$@"; do
         @ROLONG@) pass=1; break ;;
         @VALLONG@) opt=$a; continue ;;
         --yes|--assumeyes|--assume-yes|--quiet) continue ;;
+        @MARKLONG@
         --*) dropped="$dropped $a"; continue ;;
         -?*)
             rest=${a#-}
@@ -203,6 +217,7 @@ for a in "$@"; do
                 @ROSHORT@) pass=1; break ;;
                 @VALSHORT@) noisy=1; [ -n "$rest" ] || take=1; break ;;
                 y|q) ;;
+                @MARKSHORT@
                 *) noisy=1 ;;
                 esac
             done
@@ -230,7 +245,10 @@ done
 //	keep     the 1-based positions of the words that are package arguments
 //	dropped  the options remora cannot take, for the notice to the user
 func (s scanSpec) scan() string {
-	var sub, skipOp, prev, optional string
+	var sub, skipOp, mark, prev, optional string
+	if s.mark != "" {
+		mark = s.mark + "=\n"
+	}
 	if s.flagStyle {
 		sub = "flag"
 		skipOp = "    [ \"$i\" -gt 1 ] || case \"$a\" in -*) continue ;; esac\n"
@@ -241,7 +259,11 @@ func (s scanSpec) scan() string {
         prev=$a
         case "$last" in
         -*) case "$a" in
-            y|n|rdeps) dropped="$dropped $a"; continue ;;
+            y|n|rdeps)
+                [ "$a" != n ] || case "$last" in --deselect|-W|-[!-]*W) deselect= ;; esac
+                dropped="$dropped $a"; continue ;;
+            text|json)
+                [ "$last" != --circular-deps-report ] || { dropped="$dropped $a"; continue; } ;;
             *[!0-9.]*) ;;
             *) dropped="$dropped $a"; continue ;;
             esac ;;
@@ -251,6 +273,7 @@ func (s scanSpec) scan() string {
 	return strings.NewReplacer(
 		"@SUB@", sub,
 		"@SKIPOP@", skipOp,
+		"@MARK@", mark,
 		"@PREV@", prev,
 		"@OPTIONAL@", optional,
 		"@POSITION@", s.positionCases(),
@@ -258,6 +281,8 @@ func (s scanSpec) scan() string {
 		"@VALLONG@", s.valueLong,
 		"@ROSHORT@", s.readOnlyShort,
 		"@VALSHORT@", s.valueShort,
+		"@MARKLONG@", s.markLong,
+		"@MARKSHORT@", s.markShort,
 	).Replace(scanTemplate)
 }
 
@@ -320,7 +345,15 @@ remove)
 *)
 ` + scanSpecs["pacman-install"].scan() + `;;
 esac
-[ -n "$sub" ] || op=`
+[ -n "$sub" ] || op=
+# "-S -u" is "-Su". Without a package there is nothing to suggest.
+if [ "$op" = install ]; then
+    if [ -n "$upgrade" ]; then
+        op=build
+    elif [ -z "$keep" ]; then
+        op=
+    fi
+fi`
 	case "portage":
 		// emerge's default action installs; a bare atom means install,
 		// explicit flags select remove/upgrade, other flags pass through
@@ -331,7 +364,8 @@ esac
 -*|"") op= ;;
 *) op=install ;;
 esac
-` + scanSpecs[pm].scan() + `[ -n "$sub" ] || op=`
+` + scanSpecs[pm].scan() + `[ -n "$sub" ] || op=
+[ -z "$deselect" ] || [ "$op" = remove ] || op=`
 	case "apk":
 		dispatch = scanSpecs[pm].scan() + `case "$sub" in
 add) op=install ;;
