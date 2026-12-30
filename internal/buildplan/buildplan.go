@@ -100,8 +100,10 @@ func ResolveBase(dir string, m *manifest.Manifest) (string, error) {
 // UpgradeBase moves the base pin to the digest the registry currently serves
 // for the pinned image name. It returns the previous pin and the new one; the
 // pin file is rewritten only when they differ, so an up-to-date base leaves
-// base.previous naming the last distinct base. If a rollback hold is active, an
-// unreadable hold fails closed and a held base digest is not re-entered.
+// base.previous naming the last distinct base. A digest in base: is the user's
+// own pin, so the registry is not asked for a newer one. If a rollback hold is
+// active, an unreadable hold fails closed and a held base digest is not
+// re-entered.
 func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err error) {
 	start := time.Now()
 	hold, err := manifest.LoadHold(dir)
@@ -113,15 +115,18 @@ func UpgradeBase(dir string, m *manifest.Manifest) (old, updated string, err err
 		logPhaseError("base.upgrade", "base_resolve_error", start, err)
 		return "", "", fmt.Errorf("resolving current base: %w", err)
 	}
-	name, _, _ := registry.SplitDigest(old)
-	digest, err := registry.LatestDigest(name)
-	if err != nil {
-		logPhaseError("base.upgrade", "registry_error", start, err, "image", name)
-		return "", "", fmt.Errorf("checking latest base digest: %w", err)
+	updated = old
+	if _, _, explicit := registry.SplitDigest(m.Base); !explicit {
+		name, _, _ := registry.SplitDigest(old)
+		digest, err := registry.LatestDigest(name)
+		if err != nil {
+			logPhaseError("base.upgrade", "registry_error", start, err, "image", name)
+			return "", "", fmt.Errorf("checking latest base digest: %w", err)
+		}
+		updated = name + "@" + digest
 	}
-	updated = name + "@" + digest
 	if hold != nil && hold.Base != "" && updated != hold.Base {
-		// The registry no longer serves the rejected base: lift the hold.
+		// The base has moved off the rejected one: lift the hold.
 		if _, err := manifest.ClearHold(dir); err != nil {
 			return "", "", fmt.Errorf("clearing rollback hold: %w", err)
 		}

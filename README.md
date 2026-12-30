@@ -49,6 +49,7 @@ remora.yaml + base pin ──► Containerfile ──► podman quadlet (.build)
 - The base image is **pinned to a digest** in `/etc/remora/base`. A tag moves
   under you; a digest does not, so two rebuilds a week apart produce the same
   image unless `remora upgrade` moved the pin on purpose.
+  A digest written in `base:` itself is yours to move: `upgrade` keeps it.
 - A podman-systemd `.build` unit refreshes the pin, rebuilds with
   `--timestamp 0`, and hands off to `remora apply`, which rebases only when
   the built image's digest actually changed. Reboot into the update as usual.
