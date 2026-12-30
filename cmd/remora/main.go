@@ -348,12 +348,19 @@ func cmdList(dir string) error {
 	if err != nil {
 		return err
 	}
-	if len(m.Packages) == 0 {
+	var nixPkgs []string
+	if m.Nix != nil {
+		nixPkgs = m.Nix.Packages
+	}
+	if len(m.Packages) == 0 && len(nixPkgs) == 0 {
 		fmt.Println("no layered packages")
 		return nil
 	}
 	for _, p := range m.Packages {
 		fmt.Println(p)
+	}
+	for _, p := range nixPkgs {
+		fmt.Println(p, "(nix)")
 	}
 	return nil
 }
@@ -480,7 +487,11 @@ func cmdStatus(dir string) error {
 		return holdErr
 	}
 	fmt.Println("local image:  ", m.ImageTag())
-	fmt.Printf("packages:      %d layered\n", len(m.Packages))
+	fmt.Printf("packages:      %d layered", len(m.Packages))
+	if m.Nix != nil {
+		fmt.Printf(", %d nix", len(m.Nix.Packages))
+	}
+	fmt.Println()
 	fmt.Println("schedule:     ", m.OnCalendar())
 	printHoldStatus(hold, holdErr)
 	_ = host.Systemctl("--no-pager", "status", factory.TimerName)

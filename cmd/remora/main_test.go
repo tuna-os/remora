@@ -931,3 +931,37 @@ func TestRunNoArgCommandsRejectExtraArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestListAndStatusIncludeNixPackages(t *testing.T) {
+	const nixOnly = "packages: []\nnix:\n  nixpkgs: github:NixOS/nixpkgs/0123456789abcdef0123456789abcdef01234567\n  packages: [ripgrep, helix]\n"
+	output := func(t *testing.T, cmd, body string) string {
+		t.Helper()
+		dir := writeNixTestManifest(t, body)
+		return captureStdout(t, func() {
+			if err := run([]string{"--dir", dir, cmd}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, body, want string }{
+		{"nix only", nixOnly, "ripgrep (nix)\nhelix (nix)\n"},
+		{"both kinds", nixTestHead + nixTestSection, "htop\nripgrep (nix)\n"},
+		{"no nix section", "packages: [htop, vim]\n", "htop\nvim\n"},
+	} {
+		t.Run("list "+tc.name, func(t *testing.T) {
+			if got := output(t, "list", tc.body); got != tc.want {
+				t.Errorf("list = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, body, want string }{
+		{"nix only", nixOnly, "packages:      0 layered, 2 nix\n"},
+		{"no nix section", nixTestHead, "packages:      1 layered\n"},
+	} {
+		t.Run("status "+tc.name, func(t *testing.T) {
+			if got := output(t, "status", tc.body); !strings.Contains(got, tc.want) {
+				t.Errorf("status = %q, want line %q", got, tc.want)
+			}
+		})
+	}
+}
