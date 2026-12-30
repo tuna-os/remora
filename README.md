@@ -409,7 +409,8 @@ could never work against a read-only `/usr` anyway — now explains what's
 going on and offers to run `remora install foo` for you. Read-only
 subcommands (`search`, `info`, `pacman -Q`, …) pass through to the real
 binary, and so do `--help`, `--version` and dry-run flags such as
-`apt install -s` or the bundled `apt -qs install`. Options before or after the subcommand (`dnf -y install`,
+`apt install -s` or the bundled `apt -qs install`, and `emerge --pretend` or
+`pacman -S --print`. Options before or after the subcommand (`dnf -y install`,
 `apt -t bookworm install`) do not hide it, but `remora install` takes package
 names only, so the shim does not pass them on and lists the ones it dropped
 (`-y` and `-q` are dropped without a note). `sudo remora shims --remove`

@@ -58,9 +58,9 @@ func allNames() []string {
 	return result
 }
 
-// scanSpec describes the option syntax of one subcommand-style family.
-// Long options (`--name`) are matched as whole words and short options are
-// matched letter by letter, since short flags bundle (`apt -qs`, `-yt NAME`).
+// scanSpec describes the option syntax of one family. Long options (`--name`)
+// are matched as whole words and short options are matched letter by letter,
+// since short flags bundle (`apt -qs`, `-yt NAME`).
 type scanSpec struct {
 	// valueLong and valueShort list the options that take their value as
 	// the next word (`apt --target-release bookworm`, `apt -t bookworm`),
@@ -82,11 +82,25 @@ type scanSpec struct {
 	// on a read-only /usr and always passes through to the real binary.
 	readOnlyLong  string
 	readOnlyShort string
+	// flagStyle marks a tool without subcommand words (pacman, emerge): the
+	// operation is the first word when that starts with a dash, and every
+	// other word that is not an option or its value is a package.
+	flagStyle bool
+	// optionalValues marks a tool whose options may take a `y`, `n`, `rdeps`
+	// or numeric value as the next word (`emerge --ask n`, `-j 4`).
+	optionalValues bool
+	// markLong and markShort are case arms, for long options and for bundled
+	// letters, that set the variable mark, which the family's dispatch reads
+	// afterwards.
+	mark      string
+	markLong  string
+	markShort string
 }
 
 // The value lists below come from the tools' own option tables: dnf5
 // (`dnf5 <command> --help`), dnf4 (dnf/cli/option_parser.py), apt
-// (apt-private/private-cmndline.cc), zypper(8) and apk(8) of apk-tools 3.
+// (apt-private/private-cmndline.cc), zypper(8), apk(8) of apk-tools 3, pacman
+// (src/pacman/pacman.c) and portage (lib/_emerge/main.py).
 var scanSpecs = map[string]scanSpec{
 	"dnf": {
 		valueLong: "--config|--exclude|--excludepkgs|--enablerepo|--disablerepo|--enable-repo|--disable-repo|--repo|--repoid|--setopt|--setvar|" +
@@ -123,30 +137,74 @@ var scanSpecs = map[string]scanSpec{
 		readOnlyLong:  "--help|--version|--simulate",
 		readOnlyShort: "h|V|s",
 	},
+	// pacman's letters depend on the operation: `-s` and friends turn `-S`
+	// into a query, while `-Rs` is a recursive removal.
+	"pacman-install": {
+		valueLong:     pacmanValueLong,
+		valueShort:    "b|r",
+		mark:          "upgrade",
+		markLong:      `--sysupgrade) upgrade=1; continue ;;`,
+		markShort:     `u) upgrade=1; noisy=1 ;;`,
+		readOnlyLong:  "--help|--version|--print|--print-format|--print-format=*|--downloadonly|--search|--info|--list|--groups|--clean",
+		readOnlyShort: "h|V|p|w|s|i|l|g|c",
+		flagStyle:     true,
+	},
+	"pacman-remove": {
+		valueLong:     pacmanValueLong,
+		valueShort:    "b|r",
+		readOnlyLong:  "--help|--version|--print|--print-format|--print-format=*",
+		readOnlyShort: "h|V|p",
+		flagStyle:     true,
+	},
+	// Besides the read-only options, portage lists the other actions, so that
+	// `emerge vim --unmerge` is not offered as an install. `--deselect` (`-W`)
+	// is only marked: it is an action of its own unless the call is a removal.
+	"portage": {
+		valueLong: "--accept-properties|--accept-restrict|--autounmask-backtrack|--autounmask-license|--autounmask-use|--backtrack|" +
+			"--buildpkg-exclude|--color|--complete-graph-if-new-use|--complete-graph-if-new-ver|--config-root|--dynamic-deps|--exclude|" +
+			"--getbinpkg-exclude|--getbinpkg-include|--ignore-built-slot-operator-deps|--ignore-soname-deps|--implicit-system-deps|" +
+			"--jobs-tmpdir-require-free-gb|--merge-wait-scope|--misspell-suggestions|--pkg-format|--prefix|--quickpkg-direct|" +
+			"--quickpkg-direct-root|--rebuild-exclude|--rebuild-ignore|--rebuilt-binaries-timestamp|--regex-search-auto|--reinstall|" +
+			"--reinstall-atoms|--root|--search-index|--search-similarity|--sync-submodule|--sysroot|--usepkg-exclude|--usepkg-include|" +
+			"--useoldpkg-atoms|--with-bdeps|--with-bdeps-auto",
+		valueShort: "X",
+		readOnlyLong: "--help|--version|--pretend|--fetchonly|--fetch-all-uri|--check-news|--clean|--config|--depclean|--info|--list-sets|" +
+			"--metadata|--moo|--prune|--rage-clean|--regen|--resume|--search|--searchdesc|--status|--sync|--unmerge",
+		readOnlyShort:  "h|V|p|f|F|c|C|P|r|s|S",
+		mark:           "deselect",
+		markLong:       `--deselect|--deselect=y) deselect=1; dropped="$dropped $a"; continue ;;`,
+		markShort:      `W) deselect=1; noisy=1 ;;`,
+		flagStyle:      true,
+		optionalValues: true,
+	},
 }
 
-// scanTemplate is the option scan of the subcommand-style shims. The @NAME@
+const pacmanValueLong = "--arch|--ask|--assume-installed|--cachedir|--color|--config|--dbpath|--gpgdir|--hookdir|--ignore|--ignoregroup|" +
+	"--logfile|--overwrite|--root|--sysroot"
+
+// scanTemplate is the option scan of the shims. The @NAME@
 // placeholders are filled from a scanSpec.
-const scanTemplate = `sub=
+const scanTemplate = `sub=@SUB@
 keep=
 dropped=
 opt=
 dd=
 pass=
-i=0
+@MARK@@PREV@i=0
 for a in "$@"; do
     i=$((i + 1))
-    if [ -n "$opt" ]; then
+@SKIPOP@    if [ -n "$opt" ]; then
         dropped="$dropped $opt $a"
         opt=
         continue
     fi
     if [ -z "$dd" ]; then
-        case "$a" in
+@OPTIONAL@        case "$a" in
         --) dd=1; continue ;;
         @ROLONG@) pass=1; break ;;
         @VALLONG@) opt=$a; continue ;;
         --yes|--assumeyes|--assume-yes|--quiet) continue ;;
+        @MARKLONG@
         --*) dropped="$dropped $a"; continue ;;
         -?*)
             rest=${a#-}
@@ -159,6 +217,7 @@ for a in "$@"; do
                 @ROSHORT@) pass=1; break ;;
                 @VALSHORT@) noisy=1; [ -n "$rest" ] || take=1; break ;;
                 y|q) ;;
+                @MARKSHORT@
                 *) noisy=1 ;;
                 esac
             done
@@ -176,21 +235,54 @@ done
 [ -z "$pass" ] || sub=
 `
 
-// scan renders the shell that finds the subcommand of a subcommand-style
-// tool: the first word that is not an option or an option's value, so
-// `dnf -y install vim` and `apt -t bookworm install vim` are installs. A
-// `--` ends option parsing. It sets:
+// scan renders the shell that sorts the words of a call: for a
+// subcommand-style tool the subcommand is the first word that is not an option
+// or an option's value, so `dnf -y install vim` and `apt -t bookworm install
+// vim` are installs. A `--` ends option parsing. It sets:
 //
-//	sub      the subcommand, empty when the call must pass through
+//	sub      the subcommand (any non-empty word for a flagStyle tool), empty
+//	         when the call must pass through
 //	keep     the 1-based positions of the words that are package arguments
 //	dropped  the options remora cannot take, for the notice to the user
 func (s scanSpec) scan() string {
+	var sub, skipOp, mark, prev, optional string
+	if s.mark != "" {
+		mark = s.mark + "=\n"
+	}
+	if s.flagStyle {
+		sub = "flag"
+		skipOp = "    [ \"$i\" -gt 1 ] || case \"$a\" in -*) continue ;; esac\n"
+	}
+	if s.optionalValues {
+		prev = "prev=\n"
+		optional = `        last=$prev
+        prev=$a
+        case "$last" in
+        -*) case "$a" in
+            y|n|rdeps)
+                [ "$a" != n ] || case "$last" in --deselect|-W|-[!-]*W) deselect= ;; esac
+                dropped="$dropped $a"; continue ;;
+            text|json)
+                [ "$last" != --circular-deps-report ] || { dropped="$dropped $a"; continue; } ;;
+            *[!0-9.]*) ;;
+            *) dropped="$dropped $a"; continue ;;
+            esac ;;
+        esac
+`
+	}
 	return strings.NewReplacer(
+		"@SUB@", sub,
+		"@SKIPOP@", skipOp,
+		"@MARK@", mark,
+		"@PREV@", prev,
+		"@OPTIONAL@", optional,
 		"@POSITION@", s.positionCases(),
 		"@ROLONG@", s.readOnlyLong,
 		"@VALLONG@", s.valueLong,
 		"@ROSHORT@", s.readOnlyShort,
 		"@VALSHORT@", s.valueShort,
+		"@MARKLONG@", s.markLong,
+		"@MARKSHORT@", s.markShort,
 	).Replace(scanTemplate)
 }
 
@@ -230,12 +322,9 @@ fi`
 // Script renders the shim for one command of a package-manager family.
 func Script(pm, name string) (string, error) {
 	var dispatch string
-	// shiftArgs prepares "$@" for remora once op is known.
-	shiftArgs := "shift"
 	switch pm {
 	case "dnf", "zypper", "apt":
 		// Subcommand-style tools. Map mutating subcommands to remora verbs.
-		shiftArgs = keepPackageArgs
 		dispatch = scanSpecs[pm].scan() + `case "$sub" in
 install|in) op=install ;;
 remove|rm|erase|purge|autoremove) op=remove ;;
@@ -249,7 +338,22 @@ esac`
 -R|-Rs|-Rns|-Rdd) op=remove ;;
 -Syu|-Su) op=build ;;
 *) op= ;;
-esac`
+esac
+case "$op" in
+remove)
+` + scanSpecs["pacman-remove"].scan() + `;;
+*)
+` + scanSpecs["pacman-install"].scan() + `;;
+esac
+[ -n "$sub" ] || op=
+# "-S -u" is "-Su". Without a package there is nothing to suggest.
+if [ "$op" = install ]; then
+    if [ -n "$upgrade" ]; then
+        op=build
+    elif [ -z "$keep" ]; then
+        op=
+    fi
+fi`
 	case "portage":
 		// emerge's default action installs; a bare atom means install,
 		// explicit flags select remove/upgrade, other flags pass through
@@ -259,9 +363,10 @@ esac`
 --sync|--update|-u|-uDN|-avuDN) op=build ;;
 -*|"") op= ;;
 *) op=install ;;
-esac`
+esac
+` + scanSpecs[pm].scan() + `[ -n "$sub" ] || op=
+[ -z "$deselect" ] || [ "$op" = remove ] || op=`
 	case "apk":
-		shiftArgs = keepPackageArgs
 		dispatch = scanSpecs[pm].scan() + `case "$sub" in
 add) op=install ;;
 del) op=remove ;;
@@ -311,7 +416,7 @@ if [ -t 0 ] && [ -t 2 ]; then
     esac
 fi
 exit 1
-`, name, dispatch, shiftArgs), nil
+`, name, dispatch, keepPackageArgs), nil
 }
 
 // Install writes the shims for pm into dir (Dir in production). It refuses
