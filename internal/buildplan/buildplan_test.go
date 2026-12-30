@@ -122,6 +122,61 @@ func TestResolveBaseExplicitDigestSkipsRegistry(t *testing.T) {
 	}
 }
 
+// A base: carrying a digest has nothing to upgrade to: reporting the registry's
+// newer digest would be undone by the next ResolveBase, leaving base.previous
+// naming a digest that was never built from.
+func TestUpgradeBaseKeepsExplicitDigest(t *testing.T) {
+	putOnPath(t, "skopeo", "#!/bin/sh\necho sha256:new\n")
+	dir := t.TempDir()
+	const ref = "quay.io/x/y@sha256:old"
+	m := &manifest.Manifest{Base: ref}
+	old, updated, err := UpgradeBase(dir, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old != ref || updated != ref {
+		t.Errorf("UpgradeBase = %q, %q; want both %q", old, updated, ref)
+	}
+	if _, err := ResolveBase(dir, m); err != nil {
+		t.Fatal(err)
+	}
+	if pin := manifest.LoadBase(dir); pin != ref {
+		t.Errorf("saved pin = %q, want %q", pin, ref)
+	}
+	if prev := manifest.LoadBasePrevious(dir); prev != "" {
+		t.Errorf("base.previous = %q, want empty", prev)
+	}
+}
+
+// Moving a digest-pinned base: off the rejected base lifts the rollback hold;
+// staying on it keeps the hold.
+func TestUpgradeBaseExplicitDigestHold(t *testing.T) {
+	t.Setenv("PATH", "/nonexistent-dir")
+	const held = "quay.io/x/y@sha256:bad"
+	for _, c := range []struct {
+		base     string
+		wantHold bool
+	}{
+		{held, true},
+		{"quay.io/x/y@sha256:fixed", false},
+	} {
+		dir := t.TempDir()
+		if err := manifest.SaveHold(dir, manifest.HoldRecord{DerivedDigest: "sha256:derived", Base: held}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := UpgradeBase(dir, &manifest.Manifest{Base: c.base}); err != nil {
+			t.Fatalf("%s: %v", c.base, err)
+		}
+		hold, err := manifest.LoadHold(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hold != nil; got != c.wantHold {
+			t.Errorf("%s: hold present = %v, want %v", c.base, got, c.wantHold)
+		}
+	}
+}
+
 // With no base: and no pin, the booted image is followed and pinned to the
 // digest bootc reports, so the next rebuild does not chase a moving tag.
 func TestResolveBaseFollowsBootedImageDigest(t *testing.T) {
