@@ -14,7 +14,7 @@ func TestScriptPerPM(t *testing.T) {
 		{"dnf", "dnf", "install|in) op=install"},
 		{"apt", "apt-get", "/usr/bin/apt-get"},
 		{"zypper", "zypper", "remove|rm|erase|purge"},
-		{"pacman", "pacman", "-S|-Sy) op=install"},
+		{"pacman", "pacman", "-*S*) op=install"},
 		{"portage", "emerge", "--unmerge|-C|--depclean"},
 		{"apk", "apk", "add) op=install"},
 	}
@@ -288,6 +288,26 @@ func TestShimLeadingOptions(t *testing.T) {
 		{"pacman", []string{"-R", "--print-format=%n", "vim"}, true, "", ""},
 		{"pacman", []string{"-Syu", "--print"}, true, "", ""},
 		{"pacman", []string{"-S", "-h"}, true, "", ""},
+		// Other spellings of upgrade and remove. pacman bundles its letters
+		// in any order.
+		{"apt", []string{"full-upgrade"}, false, "  remora build", ""},
+		{"zypper", []string{"up"}, false, "  remora build", ""},
+		{"pacman", []string{"-Syyu"}, false, "  remora build", ""},
+		{"pacman", []string{"-Syuu"}, false, "  remora build", ""},
+		{"pacman", []string{"-ySu"}, false, "  remora build", ""},
+		{"pacman", []string{"-Syy", "vim"}, false, "  remora install vim", ""},
+		{"pacman", []string{"-Rsn", "vim"}, false, "  remora remove vim", ""},
+		{"pacman", []string{"-Rcns", "vim"}, false, "  remora remove vim", ""},
+		{"pacman", []string{"-Ss", "vim"}, true, "", ""},
+		{"pacman", []string{"-Si", "vim"}, true, "", ""},
+		{"pacman", []string{"-Sl"}, true, "", ""},
+		{"pacman", []string{"-Sg"}, true, "", ""},
+		{"pacman", []string{"-Sp", "vim"}, true, "", ""},
+		{"pacman", []string{"-Sw", "vim"}, true, "", ""},
+		{"pacman", []string{"-Sc"}, true, "", ""},
+		{"pacman", []string{"-Syuw"}, true, "", ""},
+		{"pacman", []string{"-Rp", "vim"}, true, "", ""},
+		{"pacman", []string{"-Syy"}, true, "", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.pm+" "+strings.Join(c.args, " "), func(t *testing.T) {
