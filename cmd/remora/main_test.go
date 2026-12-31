@@ -965,3 +965,59 @@ func TestListAndStatusIncludeNixPackages(t *testing.T) {
 		})
 	}
 }
+
+func TestRunDirIsNormalised(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	// os.Getwd may spell the temp dir differently than TempDir does.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for in, want := range map[string]string{
+		"state":        filepath.Join(cwd, "state"),
+		"/etc/remora/": manifest.DefaultDir,
+	} {
+		got, err := resolveDir(in)
+		if err != nil || got != want {
+			t.Errorf("resolveDir(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}
+
+func TestRunDirRejectsEmptyValue(t *testing.T) {
+	// An empty value must not silently select the current directory.
+	t.Chdir(t.TempDir())
+	err := run([]string{"--dir", "", "list"})
+	if err == nil || !strings.Contains(err.Error(), "--dir must not be empty") {
+		t.Fatalf("run(--dir \"\" list) = %v, want empty-value error", err)
+	}
+}
+
+func TestRunRelativeDirPassedOnAsAbsolute(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir("state", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := &manifest.Manifest{PackageManager: "dnf", Packages: []string{}}
+	if err := m.Save("state"); err != nil {
+		t.Fatal(err)
+	}
+	base := "quay.io/fedora/fedora-bootc@sha256:" + strings.Repeat("a", 64)
+	if err := manifest.SaveBase("state", base); err != nil {
+		t.Fatal(err)
+	}
+	var runErr error
+	out := captureStdout(t, func() { runErr = run([]string{"--dir", "state", "generate"}) })
+	if runErr != nil {
+		t.Fatalf("run(--dir state generate) = %v", runErr)
+	}
+	want := "generated " + filepath.Join(cwd, "state", "Containerfile")
+	if !strings.Contains(out, want) {
+		t.Fatalf("output = %q, want it to contain %q", out, want)
+	}
+}

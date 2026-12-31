@@ -123,7 +123,10 @@ func run(args []string) error {
 				return fmt.Errorf("--dir needs a value")
 			}
 			i++
-			dir = args[i]
+			var err error
+			if dir, err = resolveDir(args[i]); err != nil {
+				return err
+			}
 		case "--no-build":
 			noBuild = true
 		case "--remove":
@@ -228,6 +231,21 @@ func run(args []string) error {
 		// Unreachable: commands lists every case above.
 		return fmt.Errorf("unknown command %q (see remora --help)", cmd)
 	}
+}
+
+// resolveDir makes a --dir value absolute and clean. The value is written
+// into the systemd units, which do not run from the caller's directory, and
+// is compared with manifest.DefaultDir.
+func resolveDir(dir string) (string, error) {
+	// filepath.Abs("") would silently select the current directory.
+	if dir == "" {
+		return "", errors.New("--dir must not be empty")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolving --dir %q: %w", dir, err)
+	}
+	return abs, nil
 }
 
 // exePath is the absolute path of the running remora binary, for the units
