@@ -328,15 +328,24 @@ func Script(pm, name string) (string, error) {
 		dispatch = scanSpecs[pm].scan() + `case "$sub" in
 install|in) op=install ;;
 remove|rm|erase|purge|autoremove) op=remove ;;
-upgrade|update|dist-upgrade|dup) op=build ;;
+upgrade|up|update|dist-upgrade|full-upgrade|dup) op=build ;;
 *) op= ;;
 esac`
 	case "pacman":
-		// Flag-style: -S… installs, -R… removes, -Syu upgrades.
+		// Flag-style: -S… installs, -R… removes, -S…u… upgrades. The letters
+		// of a bundle come in any order and may repeat. A modifier that is
+		// not listed here (-Ss, -Sw, -Rp, ...) passes the call through.
 		dispatch = `case "${1:-}" in
--S|-Sy) op=install ;;
--R|-Rs|-Rns|-Rdd) op=remove ;;
--Syu|-Su) op=build ;;
+--*) op= ;;
+-*S*) op=install
+    case "${1#-}" in
+    *[!Syu]*) op= ;;
+    *u*) op=build ;;
+    esac ;;
+-*R*) op=remove
+    case "${1#-}" in
+    *[!Rcnsud]*) op= ;;
+    esac ;;
 *) op= ;;
 esac
 case "$op" in
