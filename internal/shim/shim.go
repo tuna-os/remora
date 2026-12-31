@@ -410,6 +410,11 @@ if [ "$op" = build ]; then
 fi
 
 echo "This is a bootc (image-based) system: /usr is read-only, so '%[1]s' cannot change packages here." >&2
+if [ "$op" != build ] && [ "$#" -eq 0 ]; then
+    # remora rejects an empty package list, so there is nothing to run.
+    echo "remora needs package names: remora $op PKG..." >&2
+    exit 1
+fi
 if [ "$op" = build ]; then
     echo "System updates are image updates. To rebuild your layered image on the newest base:" >&2
     echo "  remora build" >&2

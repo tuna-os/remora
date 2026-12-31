@@ -1,6 +1,7 @@
 package shim
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -596,6 +597,70 @@ func TestShimUpgradeDropsArgsForRemoraBuild(t *testing.T) {
 			}
 			if strings.TrimSpace(string(got)) != c.want {
 				t.Fatalf("remora called with %q, want %q", strings.TrimSpace(string(got)), c.want)
+			}
+		})
+	}
+}
+
+// TestShimWithoutPackagesSuggestsUsage covers install and remove calls that
+// name no package (`dnf autoremove`, `emerge --depclean`). `remora install`
+// and `remora remove` reject an empty list, so the shim must show the usage
+// form and neither suggest nor run the bare command.
+func TestShimWithoutPackagesSuggestsUsage(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	cases := []struct {
+		pm, name string
+		args     []string
+		op       string
+	}{
+		{"dnf", "dnf", []string{"autoremove"}, "remove"},
+		{"apt", "apt", []string{"autoremove"}, "remove"},
+		{"portage", "emerge", []string{"--depclean"}, "remove"},
+		{"pacman", "pacman", []string{"-Rs"}, "remove"},
+		{"apt", "apt", []string{"install"}, "install"},
+	}
+	for _, c := range cases {
+		t.Run(c.name+" "+strings.Join(c.args, " "), func(t *testing.T) {
+			dir := t.TempDir()
+			script, err := Script(c.pm, c.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fakeReal := filepath.Join(dir, "real-"+c.name)
+			if err := os.WriteFile(fakeReal, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			script = strings.Replace(script, "/usr/bin/"+c.name+" /usr/sbin/"+c.name+" /sbin/"+c.name+" /bin/"+c.name, fakeReal, 1)
+			script = strings.Replace(script, `[ -t 0 ] && [ -t 2 ]`, `true`, 1)
+			shimPath := filepath.Join(dir, c.name)
+			if err := os.WriteFile(shimPath, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			log := filepath.Join(dir, "remora.log")
+			fake := "#!/bin/sh\necho \"$*\" >> " + log + "\n"
+			if err := os.WriteFile(filepath.Join(dir, "remora"), []byte(fake), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(shimPath, c.args...)
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			cmd.Stdin = strings.NewReader("y\n")
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Fatalf("want exit status 1, got %v\n%s", err, out)
+			}
+			if want := "remora " + c.op + " PKG..."; !strings.Contains(string(out), want) {
+				t.Fatalf("want usage %q, got %q", want, out)
+			}
+			for _, line := range strings.Split(string(out), "\n") {
+				if line == "  remora "+c.op || line == "  remora "+c.op+" " {
+					t.Fatalf("must not suggest the bare command, got %q", out)
+				}
+			}
+			if got, err := os.ReadFile(log); !os.IsNotExist(err) {
+				t.Fatalf("remora must not be called, got %q err=%v", got, err)
 			}
 		})
 	}
