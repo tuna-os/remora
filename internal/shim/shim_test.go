@@ -1,6 +1,7 @@
 package shim
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -8,6 +9,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/tuna-os/remora/internal/pkgmgr"
 )
 
 func TestScriptPerPM(t *testing.T) {
@@ -85,22 +89,16 @@ func TestShimBehaviour(t *testing.T) {
 	}
 }
 
-// TestShimLeadingOptions runs the generated dnf and apt shims with option
-// flags before or after the subcommand. Mutating subcommands must be
-// intercepted whatever options precede them, the suggested remora command
-// must carry no option words, and read-only calls must still reach the real
-// binary.
-func TestShimLeadingOptions(t *testing.T) {
-	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("no sh")
-	}
-	cases := []struct {
-		pm       string
-		args     []string
-		real     bool   // reaches the real binary
-		suggests string // exact "  remora ..." line expected when intercepted
-		notice   string // substring of the dropped-options notice, "" for none
-	}{
+type leadingOptionCase struct {
+	pm       string
+	args     []string
+	real     bool   // reaches the real binary
+	suggests string // exact "  remora ..." line expected when intercepted
+	notice   string // substring of the dropped-options notice, "" for none
+}
+
+func leadingOptionCases() []leadingOptionCase {
+	return []leadingOptionCase{
 		{"dnf", []string{"-y", "install", "vim"}, false, "  remora install vim", ""},
 		{"apt", []string{"-y", "install", "vim"}, false, "  remora install vim", ""},
 		{"apt", []string{"install", "-y", "vim"}, false, "  remora install vim", ""},
@@ -310,6 +308,18 @@ func TestShimLeadingOptions(t *testing.T) {
 		{"pacman", []string{"-Rp", "vim"}, true, "", ""},
 		{"pacman", []string{"-Syy"}, true, "", ""},
 	}
+}
+
+// TestShimLeadingOptions runs the generated dnf and apt shims with option
+// flags before or after the subcommand. Mutating subcommands must be
+// intercepted whatever options precede them, the suggested remora command
+// must carry no option words, and read-only calls must still reach the real
+// binary.
+func TestShimLeadingOptions(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	cases := leadingOptionCases()
 	for _, c := range cases {
 		t.Run(c.pm+" "+strings.Join(c.args, " "), func(t *testing.T) {
 			dir := t.TempDir()
@@ -518,20 +528,14 @@ func TestRemoveIsFamilyIndependent(t *testing.T) {
 	}
 }
 
-// TestShimUpgradeDropsArgsForRemoraBuild runs the shims' upgrade path with the
-// arguments users habitually add (`pacman -Syu --noconfirm`, `emerge --update
-// --deep @world`, `dnf upgrade vim`) and answers the prompt. `remora build`
-// takes no arguments, so the shim must call it bare, while install and remove
-// keep theirs.
-func TestShimUpgradeDropsArgsForRemoraBuild(t *testing.T) {
-	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("no sh")
-	}
-	cases := []struct {
-		pm   string
-		args []string
-		want string
-	}{
+type upgradeCase struct {
+	pm   string
+	args []string
+	want string
+}
+
+func upgradeCases() []upgradeCase {
+	return []upgradeCase{
 		{"pacman", []string{"-Syu", "--noconfirm"}, "build"},
 		{"pacman", []string{"-Su", "foo"}, "build"},
 		{"pacman", []string{"-S", "-u"}, "build"},
@@ -557,6 +561,18 @@ func TestShimUpgradeDropsArgsForRemoraBuild(t *testing.T) {
 		{"portage", []string{"vim", "htop"}, "install vim htop"},
 		{"portage", []string{"-C", "--ask", "vim"}, "remove vim"},
 	}
+}
+
+// TestShimUpgradeDropsArgsForRemoraBuild runs the shims' upgrade path with the
+// arguments users habitually add (`pacman -Syu --noconfirm`, `emerge --update
+// --deep @world`, `dnf upgrade vim`) and answers the prompt. `remora build`
+// takes no arguments, so the shim must call it bare, while install and remove
+// keep theirs.
+func TestShimUpgradeDropsArgsForRemoraBuild(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	cases := upgradeCases()
 	for _, c := range cases {
 		t.Run(c.pm+" "+strings.Join(c.args, " "), func(t *testing.T) {
 			dir := t.TempDir()
@@ -664,4 +680,99 @@ func TestShimWithoutPackagesSuggestsUsage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// FuzzShimScan runs the generated shims on arbitrary argv words, accepting the
+// prompt, and checks that the script ends without a shell error and that
+// remora only ever gets package names taken from the argv. The words of one
+// input are separated by NUL, which no argument can contain.
+func FuzzShimScan(f *testing.F) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		f.Skip("no sh")
+	}
+	families := pkgmgr.Families()
+	seed := func(pm string, args []string) {
+		f.Add(uint8(slices.Index(families, pm)), strings.Join(args, "\x00"))
+	}
+	for _, c := range leadingOptionCases() {
+		seed(c.pm, c.args)
+	}
+	for _, c := range upgradeCases() {
+		seed(c.pm, c.args)
+	}
+
+	dir := f.TempDir()
+	write := func(path, body string) {
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			f.Fatal(err)
+		}
+	}
+	fakeReal := filepath.Join(dir, "real")
+	write(fakeReal, "#!/bin/sh\nexit 0\n")
+	write(filepath.Join(dir, "remora"), "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$REMORA_LOG\"\n")
+	shims := map[string]string{}
+	for _, pm := range families {
+		name := names(pm)[0]
+		script, err := Script(pm, name)
+		if err != nil {
+			f.Fatal(err)
+		}
+		paths := "/usr/bin/" + name + " /usr/sbin/" + name + " /sbin/" + name + " /bin/" + name
+		if !strings.Contains(script, paths) || !strings.Contains(script, `[ -t 0 ] && [ -t 2 ]`) {
+			f.Fatalf("%s shim: real-binary search list or terminal check not found", pm)
+		}
+		script = strings.Replace(script, paths, fakeReal, 1)
+		script = strings.Replace(script, `[ -t 0 ] && [ -t 2 ]`, `true`, 1)
+		shims[pm] = filepath.Join(dir, name)
+		write(shims[pm], script)
+	}
+
+	f.Fuzz(func(t *testing.T, family uint8, words string) {
+		if len(words) > 4096 {
+			t.Skip("longer than any real command line needs to be")
+		}
+		pm := families[int(family)%len(families)]
+		args := strings.Split(words, "\x00")
+		log := filepath.Join(t.TempDir(), "remora.log")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var stderr strings.Builder
+		cmd := exec.CommandContext(ctx, "sh", append([]string{shims[pm]}, args...)...)
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "REMORA_LOG="+log)
+		cmd.Stdin = strings.NewReader("y\n")
+		cmd.Stderr = &stderr
+		cmd.WaitDelay = time.Second
+		err := cmd.Run()
+
+		if ctx.Err() != nil {
+			t.Fatalf("%s %q: shim hung", pm, args)
+		}
+		// A shell reports its own errors as "<script>: ...".
+		if strings.Contains(stderr.String(), shims[pm]+":") {
+			t.Fatalf("%s %q: shell error: %s", pm, args, stderr.String())
+		}
+		// The only deliberate failure is an install or remove without packages.
+		if err != nil && (cmd.ProcessState.ExitCode() != 1 || !strings.Contains(stderr.String(), "remora needs package names")) {
+			t.Fatalf("%s %q: %v: %s", pm, args, err, stderr.String())
+		}
+
+		got, err := os.ReadFile(log)
+		if errors.Is(err, os.ErrNotExist) {
+			return // remora was not called
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		// got is the operation and then the packages, each ended by NUL.
+		call := strings.Split(strings.TrimSuffix(string(got), "\x00"), "\x00")
+		for _, pkg := range call[1:] {
+			if !slices.Contains(args, pkg) {
+				t.Fatalf("%s %q: package %q is not in the argv", pm, args, pkg)
+			}
+			if strings.HasPrefix(pkg, "-") {
+				t.Fatalf("%s %q: option %q passed as a package", pm, args, pkg)
+			}
+		}
+	})
 }
