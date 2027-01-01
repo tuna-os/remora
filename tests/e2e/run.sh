@@ -854,15 +854,18 @@ EOF
     step "Verifying the bootc wrapper on the booted layered host..."
     vm_check "bootc wrapper" previous-boot <<'EOF'
 remora shims --bootc
-export PATH="/usr/local/bin:$PATH"
-test "$(command -v bootc)" = /usr/local/bin/bootc
+# /usr/local is writable on some bases. Where it is part of the image, as on
+# fedora-bootc, the wrapper lands in the overlay for the next build.
+wrapper=/usr/local/bin/bootc
+[ -e "$wrapper" ] || wrapper=/etc/remora/system_files/usr/local/bin/bootc
+test -x "$wrapper"
 remora layered
-bootc customize list
-bootc status --json >/dev/null
-# Informational: whether sudo's search path reaches the wrapper on this base.
-echo "sudo resolves bootc to: $(sudo sh -c 'command -v bootc' || echo nothing)"
+"$wrapper" customize list
+"$wrapper" status --json >/dev/null
+# Informational: whether sudo's search path includes the wrapper's directory.
+echo "sudo PATH: $(sudo sh -c 'echo "$PATH"')"
 remora shims --remove
-test ! -e /usr/local/bin/bootc
+test ! -e "$wrapper"
 EOF
 
     step "Verifying remora enable / disable timer lifecycle..."

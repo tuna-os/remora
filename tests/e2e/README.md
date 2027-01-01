@@ -11,7 +11,7 @@
    - `htop` is installed and on `PATH`,
    - the `system_files/` overlay and `build_files/` output landed in the booted image.
 6. Runs `remora build` again with unchanged inputs and verifies the no-op rebuild invariant: the local image ID is unchanged, the booted digest is still one of the image's digests, and `bootc status` shows no staged deployment. The manifest digest may differ, because podman can rewrite only the manifest of the same image; `remora apply` must not switch then. The check is skipped if the upstream base image moved mid-run. If it moved at any time since the install, the booted-digest and staged-deployment checks here and the staged-deployment check in step 5 are skipped.
-7. Installs the `bootc` wrapper (`remora shims --bootc`), checks that `remora layered` recognises the booted deployment and that `bootc customize` reaches remora, and removes it again.
+7. Installs the `bootc` wrapper (`remora shims --bootc`), through the image overlay where `/usr/local` is read-only, checks that `remora layered` recognises the booted deployment and that `customize` reaches remora, and removes it again.
 8. Exercises `remora enable` and `remora disable` against `remora-build.timer`.
 
 A failed VM step ends the log with the reason (the step, and the failed command or message), after the staged and booted image and remora's last decisions. On GitHub Actions an `::error::` annotation carries the reason to the check run. If the image build failed, the log also shows the build's own output and error, which the annotation carries too.

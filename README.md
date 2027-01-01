@@ -403,8 +403,11 @@ packages, use `remora install` / `remora remove` or edit `packages:` in
 sudo remora shims
 ```
 
-installs interception shims in `/usr/local/bin` (machine-local and writable
-on bootc systems, ahead of `/usr/bin` in PATH). `dnf install foo` — which
+installs interception shims in `/usr/local/bin`, ahead of `/usr/bin` in PATH.
+On some bootc systems that directory is machine-local and writable. On others,
+such as fedora-bootc, it is part of the read-only image, so remora puts the
+shims in `/etc/remora/system_files/usr/local/bin` instead; run `sudo remora
+build` and reboot to get them. `dnf install foo` — which
 could never work against a read-only `/usr` anyway — now explains what's
 going on and offers to run `remora install foo` for you. Read-only
 subcommands (`search`, `info`, `pacman -Q`, …) pass through to the real
@@ -422,7 +425,8 @@ uninstalls; foreign files are never overwritten or deleted.
 sudo remora shims --bootc
 ```
 
-installs a small `bootc` wrapper in `/usr/local/bin`. It is separate from the
+installs a small `bootc` wrapper in `/usr/local/bin` (through the image overlay
+where that is read-only, like the shims above). It is separate from the
 package-manager shims and is never installed unless you ask.
 
 - `bootc customize ...` runs `remora ...`, so `bootc customize install htop`

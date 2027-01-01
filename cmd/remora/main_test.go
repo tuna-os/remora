@@ -2,15 +2,18 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/tuna-os/remora/internal/manifest"
+	"github.com/tuna-os/remora/internal/shim"
 )
 
 // Contract tests for the CLI dispatcher run() in main.go.
@@ -1019,5 +1022,39 @@ func TestRunRelativeDirPassedOnAsAbsolute(t *testing.T) {
 	want := "generated " + filepath.Join(cwd, "state", "Containerfile")
 	if !strings.Contains(out, want) {
 		t.Fatalf("output = %q, want it to contain %q", out, want)
+	}
+}
+
+// On fedora-bootc /usr/local is part of the read-only image.
+func TestShimsFallBackToOverlayOnReadOnlyDir(t *testing.T) {
+	stateDir, shimDir := t.TempDir(), t.TempDir()
+	overlay := overlayShimDir(stateDir, shimDir)
+	readOnly := &os.PathError{Op: "open", Path: shimDir, Err: syscall.EROFS}
+
+	err := installShims(stateDir, shimDir, func(d string) ([]string, error) {
+		if d == shimDir {
+			return nil, readOnly
+		}
+		path, err := shim.InstallBootc(d)
+		return []string{path}, err
+	})
+	if err != nil {
+		t.Fatalf("installShims = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(overlay, shim.BootcName)); err != nil {
+		t.Fatalf("wrapper not in the overlay: %v", err)
+	}
+
+	count, err := removeShims(stateDir, shimDir, func(d string) ([]string, error) {
+		if d == shimDir {
+			return nil, readOnly
+		}
+		return shim.Remove(d)
+	})
+	if err != nil || count != 1 {
+		t.Fatalf("removeShims = %d, %v, want 1, nil", count, err)
+	}
+	if _, err := os.Stat(filepath.Join(overlay, shim.BootcName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("wrapper still in the overlay: %v", err)
 	}
 }
