@@ -2,5 +2,14 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>tuna-os/.github"
+  ],
+  "packageRules": [
+    {
+      "description": "Hold the E2E VM boot job on ubuntu-24.04: its e2e check failed on ubuntu-26.04 in PR #279 and the cause is not yet diagnosed (issue #334). Other workflows are not held. Remove this rule once tests/e2e/run.sh passes on ubuntu-26.04.",
+      "matchDatasources": ["github-runners"],
+      "matchDepNames": ["ubuntu"],
+      "matchFileNames": [".github/workflows/e2e.yml"],
+      "allowedVersions": "!/^26\\./"
+    }
   ]
 }
