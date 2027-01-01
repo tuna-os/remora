@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tuna-os/remora/internal/bootc"
@@ -50,12 +51,15 @@ Commands:
   generate             Reconcile the Containerfile and runtime units (no build)
   shims                Install package-manager shims that redirect
                        'dnf install' etc. to remora (--remove to uninstall)
+  layered              Succeed only if the next boot is remora's local image
 
 Flags:
   --dir DIR            State directory (default /etc/remora)
   --no-build           With install/remove/upgrade/rebase: update state only
   --nix                With install/remove: edit nix.packages instead of packages
   --remove             With shims: uninstall the shims
+  --bootc              With shims: install the bootc wrapper instead
+                       ('bootc customize', and 'bootc upgrade' when layered)
   --clear              With rollback: remove an active rollback hold
   --status             With rollback: show any active rollback hold
   --apply              With apply: reboot immediately after switching
@@ -103,6 +107,7 @@ func configureLogging(verbose bool) {
 var commands = []string{
 	"init", "install", "remove", "list", "build", "apply", "upgrade", "rebase",
 	"rollback", "generate", "enable", "disable", "status", "shims",
+	"layered",
 }
 
 func run(args []string) error {
@@ -112,6 +117,7 @@ func run(args []string) error {
 	clearFlag := false
 	statusFlag := false
 	nixFlag := false
+	bootcFlag := false
 	applyFlag := false
 	softReboot := ""
 	verbose := false
@@ -137,6 +143,8 @@ func run(args []string) error {
 			statusFlag = true
 		case "--nix":
 			nixFlag = true
+		case "--bootc":
+			bootcFlag = true
 		case "--apply":
 			applyFlag = true
 		case "--soft-reboot":
@@ -180,6 +188,7 @@ func run(args []string) error {
 		{noBuild, "--no-build only applies to install, remove, upgrade and rebase", []string{"install", "remove", "upgrade", "rebase"}},
 		{nixFlag, "--nix only applies to install and remove", []string{"install", "remove"}},
 		{removeFlag, "--remove only applies to shims", []string{"shims"}},
+		{bootcFlag, "--bootc only applies to shims", []string{"shims"}},
 		{clearFlag, "--clear only applies to rollback", []string{"rollback"}},
 		{statusFlag, "--status only applies to rollback", []string{"rollback"}},
 		{applyFlag, "--apply only applies to apply", []string{"apply"}},
@@ -191,7 +200,7 @@ func run(args []string) error {
 	}
 
 	switch cmd {
-	case "init", "list", "build", "apply", "upgrade", "generate", "enable", "disable", "status", "shims":
+	case "init", "list", "build", "apply", "upgrade", "generate", "enable", "disable", "status", "shims", "layered":
 		if len(cmdArgs) > 0 {
 			return fmt.Errorf("%s takes no arguments", cmd)
 		}
@@ -226,7 +235,13 @@ func run(args []string) error {
 	case "status":
 		return cmdStatus(dir)
 	case "shims":
+		// --remove takes out every shim, the bootc wrapper included.
+		if bootcFlag && !removeFlag {
+			return cmdShimBootc(dir, shim.Dir)
+		}
 		return cmdShims(dir, removeFlag)
+	case "layered":
+		return cmdLayered(dir)
 	default:
 		// Unreachable: commands lists every case above.
 		return fmt.Errorf("unknown command %q (see remora --help)", cmd)
@@ -419,6 +434,82 @@ func startBuild() error {
 	return nil
 }
 
+// overlayShimDir is shimDir inside the manifest's file overlay, which every
+// build copies into the local image.
+func overlayShimDir(dir, shimDir string) string {
+	return filepath.Join(dir, "system_files", shimDir)
+}
+
+// installShims runs install on shimDir and prints what it wrote. On images
+// such as fedora-bootc, /usr/local is part of the read-only image, so there it
+// installs into the file overlay instead and the next build ships the files.
+func installShims(dir, shimDir string, install func(string) ([]string, error)) error {
+	installed, err := install(shimDir)
+	readOnly := errors.Is(err, syscall.EROFS)
+	if readOnly {
+		installed, err = install(overlayShimDir(dir, shimDir))
+	}
+	for _, p := range installed {
+		fmt.Println("installed", p)
+	}
+	if err == nil && readOnly {
+		fmt.Printf("%s is read-only here, so this went into the image overlay: run 'sudo remora build', then reboot\n", shimDir)
+	}
+	return err
+}
+
+// removeShims takes the shims out of both the file overlay and shimDir.
+func removeShims(dir, shimDir string, remove func(string) ([]string, error)) (int, error) {
+	count := 0
+	for _, d := range []string{overlayShimDir(dir, shimDir), shimDir} {
+		removed, err := remove(d)
+		for _, p := range removed {
+			fmt.Println("removed", p)
+		}
+		count += len(removed)
+		if errors.Is(err, syscall.EROFS) && d == shimDir {
+			fmt.Printf("%s is read-only here: shims that remora added to the image go away after 'sudo remora build' and a reboot\n", shimDir)
+			continue
+		}
+		if err != nil {
+			return count, err
+		}
+	}
+	return count, nil
+}
+
+func cmdShimBootc(dir, shimDir string) error {
+	err := installShims(dir, shimDir, func(d string) ([]string, error) {
+		path, err := shim.InstallBootc(d)
+		if err != nil {
+			return nil, err
+		}
+		return []string{path}, nil
+	})
+	if err != nil {
+		return fmt.Errorf("installing the bootc wrapper: %w", err)
+	}
+	fmt.Println("'bootc customize' runs remora, and a bare 'bootc upgrade' on a layered system runs 'remora upgrade'")
+	return nil
+}
+
+// cmdLayered fails unless the next boot is remora's local image.
+func cmdLayered(dir string) error {
+	m, err := manifest.Load(dir)
+	if err != nil {
+		return err
+	}
+	status, err := bootc.GetStatus()
+	if err != nil {
+		return err
+	}
+	if !buildplan.Layered(status, m.ImageTag()) {
+		return fmt.Errorf("the next boot is not %s", m.ImageTag())
+	}
+	fmt.Println("the next boot is", m.ImageTag())
+	return nil
+}
+
 func cmdShims(dir string, remove bool) error {
 	return cmdShimsIn(dir, shim.Dir, remove)
 }
@@ -426,10 +517,7 @@ func cmdShims(dir string, remove bool) error {
 func cmdShimsIn(dir, shimDir string, remove bool) error {
 	start := time.Now()
 	if remove {
-		removed, err := shim.Remove(shimDir)
-		for _, p := range removed {
-			fmt.Println("removed", p)
-		}
+		count, err := removeShims(dir, shimDir, shim.Remove)
 		if err != nil {
 			slog.Debug("failed to remove shims",
 				"phase", "shims.remove",
@@ -441,7 +529,7 @@ func cmdShimsIn(dir, shimDir string, remove bool) error {
 		}
 		slog.Debug("removed shims",
 			"phase", "shims.remove",
-			"count", len(removed),
+			"count", count,
 			"duration_ms", time.Since(start).Milliseconds(),
 		)
 		return nil
@@ -467,10 +555,12 @@ func cmdShimsIn(dir, shimDir string, remove bool) error {
 		}
 		pm = p
 	}
-	installed, err := shim.Install(shimDir, pm)
-	for _, p := range installed {
-		fmt.Println("installed", p)
-	}
+	installed := 0
+	err = installShims(dir, shimDir, func(d string) ([]string, error) {
+		paths, err := shim.Install(d, pm)
+		installed = len(paths)
+		return paths, err
+	})
 	if err != nil {
 		slog.Debug("failed to install shims",
 			"phase", "shims.install",
@@ -484,7 +574,7 @@ func cmdShimsIn(dir, shimDir string, remove bool) error {
 	slog.Debug("installed shims",
 		"phase", "shims.install",
 		"pm", pm,
-		"count", len(installed),
+		"count", installed,
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
 	fmt.Println("mutating package commands now redirect to remora; read-only ones pass through")

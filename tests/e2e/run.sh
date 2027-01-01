@@ -851,6 +851,23 @@ EOF
     step "Verifying no-op rebuild invariant on booted host..."
     verify_noop "$base_before_reboot"
 
+    step "Verifying the bootc wrapper on the booted layered host..."
+    vm_check "bootc wrapper" previous-boot <<'EOF'
+remora shims --bootc
+# /usr/local is writable on some bases. Where it is part of the image, as on
+# fedora-bootc, the wrapper lands in the overlay for the next build.
+wrapper=/usr/local/bin/bootc
+[ -e "$wrapper" ] || wrapper=/etc/remora/system_files/usr/local/bin/bootc
+test -x "$wrapper"
+remora layered
+"$wrapper" customize list
+"$wrapper" status --json >/dev/null
+# Informational: whether sudo's search path includes the wrapper's directory.
+echo "sudo PATH: $(sudo sh -c 'echo "$PATH"')"
+remora shims --remove
+test ! -e "$wrapper"
+EOF
+
     step "Verifying remora enable / disable timer lifecycle..."
     vm_check "timer lifecycle check" previous-boot <<'EOF'
 remora enable

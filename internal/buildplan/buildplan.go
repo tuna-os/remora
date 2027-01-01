@@ -14,6 +14,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/tuna-os/remora/internal/bootc"
@@ -617,4 +618,19 @@ func SaveNixInputs(dir string, m *manifest.Manifest, ups []NixInputUpdate) error
 		m.Nix.Inputs[u.Name] = in
 	}
 	return m.Save(dir)
+}
+
+// Layered reports whether the next boot is remora's local image: the staged
+// deployment if there is one, otherwise the booted one. The bootc wrapper
+// asks this before it turns `bootc upgrade` into `remora upgrade`.
+func Layered(status bootc.Status, tag string) bool {
+	d := status.Staged
+	if d == nil {
+		d = status.Booted
+	}
+	if d == nil || d.Transport != "containers-storage" {
+		return false
+	}
+	ref, _, _ := strings.Cut(d.Image, "@")
+	return ref == tag
 }

@@ -403,8 +403,11 @@ packages, use `remora install` / `remora remove` or edit `packages:` in
 sudo remora shims
 ```
 
-installs interception shims in `/usr/local/bin` (machine-local and writable
-on bootc systems, ahead of `/usr/bin` in PATH). `dnf install foo` — which
+installs interception shims in `/usr/local/bin`, ahead of `/usr/bin` in PATH.
+On some bootc systems that directory is machine-local and writable. On others,
+such as fedora-bootc, it is part of the read-only image, so remora puts the
+shims in `/etc/remora/system_files/usr/local/bin` instead; run `sudo remora
+build` and reboot to get them. `dnf install foo` — which
 could never work against a read-only `/usr` anyway — now explains what's
 going on and offers to run `remora install foo` for you. Read-only
 subcommands (`search`, `info`, `pacman -Q`, …) pass through to the real
@@ -415,6 +418,30 @@ binary, and so do `--help`, `--version` and dry-run flags such as
 names only, so the shim does not pass them on and lists the ones it dropped
 (`-y` and `-q` are dropped without a note). `sudo remora shims --remove`
 uninstalls; foreign files are never overwritten or deleted.
+
+## `bootc customize` (optional bootc wrapper)
+
+```bash
+sudo remora shims --bootc
+```
+
+installs a small `bootc` wrapper in `/usr/local/bin` (through the image overlay
+where that is read-only, like the shims above). It is separate from the
+package-manager shims and is never installed unless you ask.
+
+- `bootc customize ...` runs `remora ...`, so `bootc customize install htop`
+  is `remora install htop`.
+- A bare `bootc upgrade` on a remora-layered system runs `remora upgrade`,
+  which is what picks up new base images there. With any flag it warns and
+  passes through to the real `bootc`.
+- Every other command passes through unchanged.
+
+It only catches calls that find `/usr/local/bin/bootc` first on `PATH`.
+Services that call `/usr/bin/bootc`, including bootc's own update service,
+skip it. Some distributions leave `/usr/local/bin` out of sudo's search path;
+there, `sudo bootc customize` reaches the real `bootc`, so use it from a root
+shell or call `sudo remora` directly. `bootc status` still shows the local
+image. `sudo remora shims --remove` takes the wrapper out.
 
 ## uupd integration (zero dependencies)
 
@@ -443,6 +470,8 @@ needed on those systems, and no linkage in either direction: it's one
 | `remora status` | Booted image, manifest summary, timer state |
 | `remora generate` | Reconcile the Containerfile, build quadlet, and timer without building |
 | `remora shims [--remove]` | Install/remove package-manager interception |
+| `remora shims --bootc` | Install the optional `bootc` wrapper |
+| `remora layered` | Succeed only if the next boot is remora's local image |
 
 `--no-build` on install/remove/upgrade/rebase edits state without triggering a
 build; `--dir` overrides the state directory (useful for tests/CI); a relative

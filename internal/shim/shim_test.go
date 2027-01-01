@@ -776,3 +776,77 @@ func FuzzShimScan(f *testing.F) {
 		}
 	})
 }
+
+// TestBootcWrapper runs the wrapper with a fake bootc and a fake remora and
+// asserts which of the two each call reaches.
+func TestBootcWrapper(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real-bootc")
+	if err := os.WriteFile(real, []byte("#!/bin/sh\necho BOOTC:$*\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeRemora := "#!/bin/sh\nif [ \"$1\" = layered ]; then exit \"$LAYERED_EXIT\"; fi\necho REMORA:$*\n"
+	if err := os.WriteFile(filepath.Join(dir, "remora"), []byte(fakeRemora), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.Replace(BootcScript(), "/usr/bin/bootc /usr/sbin/bootc /sbin/bootc /bin/bootc", real, 1)
+	wrapper := filepath.Join(dir, "bootc")
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		layered bool
+		args    []string
+		want    string
+	}{
+		{false, []string{"customize", "install", "htop"}, "REMORA:install htop"},
+		{true, []string{"upgrade"}, "REMORA:upgrade"},
+		{true, []string{"update"}, "REMORA:upgrade"},
+		{false, []string{"upgrade"}, "BOOTC:upgrade"},
+		{true, []string{"upgrade", "--check"}, "BOOTC:upgrade --check"},
+		{true, []string{"status", "--json"}, "BOOTC:status --json"},
+		{true, []string{"switch", "--transport=containers-storage", "x"}, "BOOTC:switch --transport=containers-storage x"},
+		{true, nil, "BOOTC:"},
+	}
+	for _, c := range cases {
+		cmd := exec.Command(wrapper, c.args...)
+		exit := "1"
+		if c.layered {
+			exit = "0"
+		}
+		cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "LAYERED_EXIT="+exit)
+		out, err := cmd.Output()
+		if err != nil || strings.TrimSpace(string(out)) != c.want {
+			t.Errorf("layered=%v bootc %v = %q (err %v), want %q", c.layered, c.args, out, err, c.want)
+		}
+	}
+}
+
+func TestBootcWrapperInstallRemove(t *testing.T) {
+	dir := t.TempDir()
+	path, err := InstallBootc(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Installing package shims must leave the wrapper alone.
+	if _, err := Install(dir, "dnf"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("package shims removed the bootc wrapper: %v", err)
+	}
+	removed, err := Remove(dir)
+	if err != nil || !slices.Contains(removed, path) {
+		t.Fatalf("Remove = %v, %v; want it to include %s", removed, err, path)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallBootc(dir); err == nil {
+		t.Fatal("InstallBootc overwrote a foreign file")
+	}
+}
