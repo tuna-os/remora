@@ -238,12 +238,17 @@ done
 // scan renders the shell that sorts the words of a call: for a
 // subcommand-style tool the subcommand is the first word that is not an option
 // or an option's value, so `dnf -y install vim` and `apt -t bookworm install
-// vim` are installs. A `--` ends option parsing. It sets:
+// vim` are installs. It sets:
 //
 //	sub      the subcommand (any non-empty word for a flagStyle tool), empty
 //	         when the call must pass through
 //	keep     the 1-based positions of the words that are package arguments
 //	dropped  the options remora cannot take, for the notice to the user
+//
+// A `--` ends option parsing: later words are not matched against any option,
+// and `--` itself is not passed on. A dash-leading word after both `--` and the
+// subcommand is still added to dropped, not keep, because remora cannot take a
+// package name that starts with '-'.
 func (s scanSpec) scan() string {
 	var sub, skipOp, mark, prev, optional string
 	if s.mark != "" {
