@@ -25,7 +25,7 @@ for how far that goal has actually been carried today.
   v0.4.0 (#34). v0.4.4 fixed the dnf rpmdb failure (#98) and v0.4.6 reconciles
   runtime units with the manifest (#172). v0.4.7 and v0.4.8 list no user-facing
   fix or feature in `CHANGELOG.md`: only docs, CI and internal refactors.
-- **Preinstalled**: TunaOS images pin `REMORA_VERSION=v0.4.6` via
+- **Preinstalled**: TunaOS images pin `REMORA_VERSION=v0.4.8` via
   `build_scripts/install-remora.sh` in tuna-os/tunaOS. Renovate bumps that
   version but not the pinned checksums.
 - **Maturity**: active development since 07-11; every package under
