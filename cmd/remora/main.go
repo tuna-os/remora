@@ -50,12 +50,15 @@ Commands:
   generate             Reconcile the Containerfile and runtime units (no build)
   shims                Install package-manager shims that redirect
                        'dnf install' etc. to remora (--remove to uninstall)
+  layered              Succeed only if the next boot is remora's local image
 
 Flags:
   --dir DIR            State directory (default /etc/remora)
   --no-build           With install/remove/upgrade/rebase: update state only
   --nix                With install/remove: edit nix.packages instead of packages
   --remove             With shims: uninstall the shims
+  --bootc              With shims: install the bootc wrapper instead
+                       ('bootc customize', and 'bootc upgrade' when layered)
   --clear              With rollback: remove an active rollback hold
   --status             With rollback: show any active rollback hold
   --apply              With apply: reboot immediately after switching
@@ -103,6 +106,7 @@ func configureLogging(verbose bool) {
 var commands = []string{
 	"init", "install", "remove", "list", "build", "apply", "upgrade", "rebase",
 	"rollback", "generate", "enable", "disable", "status", "shims",
+	"layered",
 }
 
 func run(args []string) error {
@@ -112,6 +116,7 @@ func run(args []string) error {
 	clearFlag := false
 	statusFlag := false
 	nixFlag := false
+	bootcFlag := false
 	applyFlag := false
 	softReboot := ""
 	verbose := false
@@ -137,6 +142,8 @@ func run(args []string) error {
 			statusFlag = true
 		case "--nix":
 			nixFlag = true
+		case "--bootc":
+			bootcFlag = true
 		case "--apply":
 			applyFlag = true
 		case "--soft-reboot":
@@ -180,6 +187,7 @@ func run(args []string) error {
 		{noBuild, "--no-build only applies to install, remove, upgrade and rebase", []string{"install", "remove", "upgrade", "rebase"}},
 		{nixFlag, "--nix only applies to install and remove", []string{"install", "remove"}},
 		{removeFlag, "--remove only applies to shims", []string{"shims"}},
+		{bootcFlag, "--bootc only applies to shims", []string{"shims"}},
 		{clearFlag, "--clear only applies to rollback", []string{"rollback"}},
 		{statusFlag, "--status only applies to rollback", []string{"rollback"}},
 		{applyFlag, "--apply only applies to apply", []string{"apply"}},
@@ -191,7 +199,7 @@ func run(args []string) error {
 	}
 
 	switch cmd {
-	case "init", "list", "build", "apply", "upgrade", "generate", "enable", "disable", "status", "shims":
+	case "init", "list", "build", "apply", "upgrade", "generate", "enable", "disable", "status", "shims", "layered":
 		if len(cmdArgs) > 0 {
 			return fmt.Errorf("%s takes no arguments", cmd)
 		}
@@ -226,7 +234,13 @@ func run(args []string) error {
 	case "status":
 		return cmdStatus(dir)
 	case "shims":
+		// --remove takes out every shim, the bootc wrapper included.
+		if bootcFlag && !removeFlag {
+			return cmdShimBootc(shim.Dir)
+		}
 		return cmdShims(dir, removeFlag)
+	case "layered":
+		return cmdLayered(dir)
 	default:
 		// Unreachable: commands lists every case above.
 		return fmt.Errorf("unknown command %q (see remora --help)", cmd)
@@ -416,6 +430,33 @@ func startBuild() error {
 		"service", factory.ServiceName,
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
+	return nil
+}
+
+func cmdShimBootc(shimDir string) error {
+	path, err := shim.InstallBootc(shimDir)
+	if err != nil {
+		return fmt.Errorf("installing the bootc wrapper: %w", err)
+	}
+	fmt.Println("installed", path)
+	fmt.Println("'bootc customize' now runs remora, and a bare 'bootc upgrade' on a layered system runs 'remora upgrade'")
+	return nil
+}
+
+// cmdLayered fails unless the next boot is remora's local image.
+func cmdLayered(dir string) error {
+	m, err := manifest.Load(dir)
+	if err != nil {
+		return err
+	}
+	status, err := bootc.GetStatus()
+	if err != nil {
+		return err
+	}
+	if !buildplan.Layered(status, m.ImageTag()) {
+		return fmt.Errorf("the next boot is not %s", m.ImageTag())
+	}
+	fmt.Println("the next boot is", m.ImageTag())
 	return nil
 }
 

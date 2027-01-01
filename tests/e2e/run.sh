@@ -851,6 +851,20 @@ EOF
     step "Verifying no-op rebuild invariant on booted host..."
     verify_noop "$base_before_reboot"
 
+    step "Verifying the bootc wrapper on the booted layered host..."
+    vm_check "bootc wrapper" previous-boot <<'EOF'
+remora shims --bootc
+export PATH="/usr/local/bin:$PATH"
+test "$(command -v bootc)" = /usr/local/bin/bootc
+remora layered
+bootc customize list
+bootc status --json >/dev/null
+# Informational: whether sudo's search path reaches the wrapper on this base.
+echo "sudo resolves bootc to: $(sudo sh -c 'command -v bootc' || echo nothing)"
+remora shims --remove
+test ! -e /usr/local/bin/bootc
+EOF
+
     step "Verifying remora enable / disable timer lifecycle..."
     vm_check "timer lifecycle check" previous-boot <<'EOF'
 remora enable

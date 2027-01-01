@@ -416,6 +416,29 @@ names only, so the shim does not pass them on and lists the ones it dropped
 (`-y` and `-q` are dropped without a note). `sudo remora shims --remove`
 uninstalls; foreign files are never overwritten or deleted.
 
+## `bootc customize` (optional bootc wrapper)
+
+```bash
+sudo remora shims --bootc
+```
+
+installs a small `bootc` wrapper in `/usr/local/bin`. It is separate from the
+package-manager shims and is never installed unless you ask.
+
+- `bootc customize ...` runs `remora ...`, so `bootc customize install htop`
+  is `remora install htop`.
+- A bare `bootc upgrade` on a remora-layered system runs `remora upgrade`,
+  which is what picks up new base images there. With any flag it warns and
+  passes through to the real `bootc`.
+- Every other command passes through unchanged.
+
+It only catches calls that find `/usr/local/bin/bootc` first on `PATH`.
+Services that call `/usr/bin/bootc`, including bootc's own update service,
+skip it. Some distributions leave `/usr/local/bin` out of sudo's search path;
+there, `sudo bootc customize` reaches the real `bootc`, so use it from a root
+shell or call `sudo remora` directly. `bootc status` still shows the local
+image. `sudo remora shims --remove` takes the wrapper out.
+
 ## uupd integration (zero dependencies)
 
 If [uupd](https://github.com/ublue-os/uupd) is present, `remora init` drops
@@ -443,6 +466,8 @@ needed on those systems, and no linkage in either direction: it's one
 | `remora status` | Booted image, manifest summary, timer state |
 | `remora generate` | Reconcile the Containerfile, build quadlet, and timer without building |
 | `remora shims [--remove]` | Install/remove package-manager interception |
+| `remora shims --bootc` | Install the optional `bootc` wrapper |
+| `remora layered` | Succeed only if the next boot is remora's local image |
 
 `--no-build` on install/remove/upgrade/rebase edits state without triggering a
 build; `--dir` overrides the state directory (useful for tests/CI); a relative
