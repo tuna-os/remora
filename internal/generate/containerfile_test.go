@@ -70,7 +70,7 @@ func TestContainerfileRemoveAndLockBase(t *testing.T) {
 		"apt remove":    {"apt", manifest.Manifest{Remove: []string{"less"}}, []string{"apt-get remove -y $unwanted"}},
 		"pacman remove": {"pacman", manifest.Manifest{Remove: []string{"fastfetch"}}, []string{"pacman -R --noconfirm $unwanted"}},
 		"dnf locked": {"dnf", manifest.Manifest{LockBase: true, Packages: []string{"htop"}}, []string{
-			`--setopt="*.excludepkgs=$excludes"`, "comm -23 /tmp/base-pkgs -", "rm -rf /var/lib/dnf/history*",
+			`--setopt="*.excludepkgs=$excludes"`, `! { [ ! -f "$p" ] && rpm -q`, "comm -23 /tmp/base-pkgs -", "rm -rf /var/lib/dnf/history*",
 		}},
 		"apt locked": {"apt", manifest.Manifest{LockBase: true, Packages: []string{"htop"}}, []string{
 			"apt-mark hold $locks", "--no-upgrade --no-remove", "apt-mark unhold $locks", "comm -23 /tmp/base-pkgs -",

@@ -137,8 +137,9 @@ var pms = map[string]pm{
 				"excludes=\"$(rpm -qa --qf '%{NAME}.%{ARCH},')\"\n",
 			install: func(pkgs []string) string {
 				// An excluded name cannot be asked for, so leave out what
-				// the base already has.
-				return ifInstalled("wanted", `rpm -q "$p" >/dev/null 2>&1`, true, pkgs) +
+				// the base already has. A package file is kept: rpm -q
+				// succeeds on the file itself.
+				return ifInstalled("wanted", `{ [ ! -f "$p" ] && rpm -q "$p" >/dev/null 2>&1; }`, true, pkgs) +
 					"if [ -n \"$wanted\" ]; then\n" +
 					"    dnf -y --setopt=\"*.excludepkgs=$excludes\" --setopt=obsoletes=False install $wanted\n" +
 					"fi"
