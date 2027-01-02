@@ -108,7 +108,7 @@ jobs:
   build:
     # No job-level `if:` on this job; see the comment on `test`.
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -178,10 +178,49 @@ jobs:
           test "$id1" = "$id2"
           grep -qF -- "$digest1" <<<"$digests2"
 
+      - name: Verify labels, lock_base and remove
+        run: |
+          set -euo pipefail
+          D=$(mktemp -d)
+          trap 'sudo rm -rf "$D"' EXIT
+
+          # The label names the image the local one follows.
+          test "$(sudo podman image inspect --format '{{ index .Labels "io.github.bootc-dev.local.remote-base-ref" }}' localhost/remora-ci:latest)" = quay.io/fedora/fedora-bootc:latest
+
+          BASE=quay.io/fedora/fedora-bootc:latest
+          run() { sudo podman run --rm --entrypoint "" "$1" sh -c "$2"; }
+          nevra="rpm -qa --qf '%{NAME}-%{EVR}.%{ARCH}\n' | LC_ALL=C sort"
+
+          # lock_base: packages are added, none of the base's change, and a
+          # package file from system_files installs by path. bash is in the
+          # base, and asking for it again is not an error.
+          mkdir -p "$D/system_files/usr/share/remora-rpms"
+          sudo podman run --rm --volume "$D/system_files/usr/share/remora-rpms:/out:Z" --entrypoint "" "$BASE" \
+            dnf -y download tree --destdir /out
+          rpmfile=$(cd "$D/system_files" && ls usr/share/remora-rpms/*.rpm | head -n1)
+          printf 'base: %s\nlock_base: true\npackages: [htop, bash, /%s]\n' "$BASE" "$rpmfile" | sudo tee "$D/remora.yaml"
+          sudo ./remora generate --dir "$D"
+          sudo podman build --timestamp 0 -t localhost/remora-ci-locked:latest "$D"
+          run localhost/remora-ci-locked:latest 'rpm -q htop tree'
+          run "$BASE" "$nevra" > "$D/base.list"
+          run localhost/remora-ci-locked:latest "$nevra" > "$D/layered.list"
+          test -s "$D/base.list"
+          changed=$(LC_ALL=C comm -23 "$D/base.list" "$D/layered.list")
+          echo "$changed"
+          test -z "$changed"
+
+          # remove: a base package goes, and a name the base lacks is skipped.
+          run "$BASE" 'rpm -q toolbox'
+          printf 'base: %s\nremove: [toolbox, no-such-package]\n' "$BASE" | sudo tee "$D/remora.yaml"
+          sudo rm -rf "$D/system_files"
+          sudo ./remora generate --dir "$D"
+          sudo podman build --timestamp 0 -t localhost/remora-ci-removed:latest "$D"
+          run localhost/remora-ci-removed:latest '! rpm -q toolbox'
+
   build-apt:
     # No job-level `if:` on this job; see the comment on `test`.
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -262,6 +301,37 @@ jobs:
           test "$id1" = "$id2"
           grep -qF -- "$digest1" <<<"$digests2"
 
+      - name: Verify lock_base and remove
+        run: |
+          set -euo pipefail
+          D=$(mktemp -d)
+          trap 'sudo rm -rf "$D"' EXIT
+
+          BASE=ghcr.io/tuna-os/flounder:base
+          run() { sudo podman run --rm --entrypoint "" "$1" sh -c "$2"; }
+          debs="dpkg-query -W -f='\${binary:Package}=\${Version}\n' | LC_ALL=C sort"
+
+          # lock_base: packages are added and none of the base's change.
+          printf 'base: %s\nlock_base: true\npackages: [htop, bash]\n' "$BASE" | sudo tee "$D/remora.yaml"
+          sudo ./remora generate --dir "$D"
+          sudo podman build --timestamp 0 -t localhost/remora-ci-apt-locked:latest "$D"
+          run localhost/remora-ci-apt-locked:latest 'dpkg-query -W htop'
+          run "$BASE" "$debs" > "$D/base.list"
+          run localhost/remora-ci-apt-locked:latest "$debs" > "$D/layered.list"
+          test -s "$D/base.list"
+          changed=$(LC_ALL=C comm -23 "$D/base.list" "$D/layered.list")
+          echo "$changed"
+          test -z "$changed"
+          # Every hold remora placed is released.
+          test "$(run localhost/remora-ci-apt-locked:latest 'apt-mark showhold')" = "$(run "$BASE" 'apt-mark showhold')"
+
+          # remove: a base package goes, and a name the base lacks is skipped.
+          run "$BASE" 'dpkg -s less >/dev/null'
+          printf 'base: %s\nremove: [less, no-such-package]\n' "$BASE" | sudo tee "$D/remora.yaml"
+          sudo ./remora generate --dir "$D"
+          sudo podman build --timestamp 0 -t localhost/remora-ci-apt-removed:latest "$D"
+          run localhost/remora-ci-apt-removed:latest '! command -v less'
+
   build-pacman:
     # No job-level `if:` on this job; see the comment on `test`.
     runs-on: ubuntu-26.04
@@ -335,6 +405,21 @@ jobs:
           sudo podman build --timestamp 0 -t localhost/remora-ci-pacman:latest "$D"
           id2=$(sudo podman image inspect --format '{{.Id}}' localhost/remora-ci-pacman:latest)
           test "$id1" = "$id2"
+
+      - name: Verify remove
+        run: |
+          set -euo pipefail
+          D=$(mktemp -d)
+          trap 'sudo rm -rf "$D"' EXIT
+          BASE=ghcr.io/tuna-os/marlin:base
+          run() { sudo podman run --rm --entrypoint "" "$1" sh -c "$2"; }
+
+          # remove: a base package goes, and a name the base lacks is skipped.
+          run "$BASE" 'pacman -Qq fastfetch'
+          printf 'base: %s\nremove: [fastfetch, no-such-package]\n' "$BASE" | sudo tee "$D/remora.yaml"
+          sudo ./remora generate --dir "$D"
+          sudo podman build --timestamp 0 -t localhost/remora-ci-pacman-removed:latest "$D"
+          run localhost/remora-ci-pacman-removed:latest '! pacman -Qq fastfetch'
 
   required-checks:
     if: always()

@@ -36,6 +36,12 @@ type pm struct {
 	// package manager has a resolver. nil means no lockfile support, and
 	// generation always uses install.
 	installLock func(path string) string
+	// remove uninstalls the named base packages, skipping any the base does
+	// not have. nil means remove: is not supported.
+	remove func(pkgs []string) string
+	// locked installs without changing any package the base already has.
+	// nil means lock_base: is not supported.
+	locked *lockedPM
 	// scrub lists paths to delete after the package transaction. Package
 	// state that varies between otherwise-identical builds (logs, history
 	// databases) would otherwise perturb the image digest and defeat the
@@ -43,6 +49,52 @@ type pm struct {
 	// part of the layer; listing them here is harmless but redundant.
 	scrub []string
 }
+
+// lockedPM is the lock_base: variant of a package transaction.
+type lockedPM struct {
+	// before records the base's packages and stops the package manager from
+	// moving them; install then adds pkgs; after fails the build if a base
+	// package changed or went away anyway.
+	before  string
+	install func(pkgs []string) string
+	after   string
+}
+
+// ifInstalled renders shell that sets $name to those of pkgs for which test
+// (a command using "$p") succeeds, or, with negate, fails.
+func ifInstalled(name, test string, negate bool, pkgs []string) string {
+	not := ""
+	if negate {
+		not = "! "
+	}
+	return name + "=\"$(for p in " + strings.Join(pkgs, " ") + "; do if " + not + test +
+		"; then echo \"$p\"; fi; done)\"\n"
+}
+
+// removeInstalled renders removal of whichever of pkgs the base has.
+func removeInstalled(test, command string) func([]string) string {
+	return func(pkgs []string) string {
+		return ifInstalled("unwanted", test, false, pkgs) +
+			"if [ -n \"$unwanted\" ]; then\n    " + command + " $unwanted\nfi"
+	}
+}
+
+// failIfChanged renders the check that every line of /tmp/base-pkgs is still in
+// the output of list.
+func failIfChanged(list string) string {
+	return "changed=\"$(" + list + " | sort | comm -23 /tmp/base-pkgs -)\"\n" +
+		"if [ -n \"$changed\" ]; then\n" +
+		"    echo 'remora: lock_base is set, but these base packages would change:' >&2\n" +
+		"    echo \"$changed\" >&2\n" +
+		"    exit 1\n" +
+		"fi\n"
+}
+
+const (
+	rpmList  = `rpm -qa --qf '%{NAME}-%{EVR}.%{ARCH}\n'`
+	dpkgList = `dpkg-query -W -f='${db:Status-Abbrev}\t${binary:Package}=${Version}\n' | sed -n 's/^.i[[:space:]]*//p'`
+	dpkgHas  = `dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^.i'`
+)
 
 // commonScrub is deleted after the package transaction regardless of package
 // manager. Logs record timestamps and hostnames, so they differ on every
@@ -75,6 +127,23 @@ var pms = map[string]pm{
 		},
 		installLock: func(path string) string {
 			return "dnf5 manifest install --assumeyes --manifest " + path
+		},
+		remove: removeInstalled(`rpm -q "$p" >/dev/null 2>&1`, "dnf -y remove"),
+		// Excluding every installed name.arch from every repository leaves
+		// the installed packages to satisfy dependencies, and nothing newer
+		// or older to replace them with. It needs no plugin, on dnf4 or dnf5.
+		locked: &lockedPM{
+			before: rpmList + " | sort > /tmp/base-pkgs\n" +
+				"excludes=\"$(rpm -qa --qf '%{NAME}.%{ARCH},')\"\n",
+			install: func(pkgs []string) string {
+				// An excluded name cannot be asked for, so leave out what
+				// the base already has.
+				return ifInstalled("wanted", `rpm -q "$p" >/dev/null 2>&1`, true, pkgs) +
+					"if [ -n \"$wanted\" ]; then\n" +
+					"    dnf -y --setopt=\"*.excludepkgs=$excludes\" --setopt=obsoletes=False install $wanted\n" +
+					"fi"
+			},
+			after: failIfChanged(rpmList),
 		},
 		// dnf's history database records transaction timestamps. The rpmdb
 		// under /usr/lib/sysimage/rpm is deliberately NOT scrubbed — it is
@@ -109,6 +178,7 @@ var pms = map[string]pm{
 				"    exit 1\n" +
 				"fi"
 		},
+		remove: removeInstalled(`pacman -Qq "$p" >/dev/null 2>&1`, "pacman -R --noconfirm"),
 		// Where bootc images keep pacman's log; it has timestamps.
 		scrub: []string{"/usr/lib/sysimage/log/pacman.log"},
 	},
@@ -134,6 +204,20 @@ var pms = map[string]pm{
 				"if [ -n \"$lock_pkgs\" ]; then\n" +
 				"    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $lock_pkgs\n" +
 				"fi"
+		},
+		remove: removeInstalled(dpkgHas, "DEBIAN_FRONTEND=noninteractive apt-get remove -y"),
+		// Hold every installed package for the transaction, then release the
+		// ones that were not already held.
+		locked: &lockedPM{
+			before: dpkgList + " | sort > /tmp/base-pkgs\n" +
+				"apt-mark showhold > /tmp/held\n" +
+				"locks=\"$(sed 's/=.*//' /tmp/base-pkgs | grep -vxFf /tmp/held || true)\"\n" +
+				"if [ -n \"$locks\" ]; then apt-mark hold $locks >/dev/null; fi\n",
+			install: func(pkgs []string) string {
+				return "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-upgrade --no-remove \\\n    " +
+					strings.Join(pkgs, " \\\n    ")
+			},
+			after: "if [ -n \"$locks\" ]; then apt-mark unhold $locks >/dev/null; fi\n" + failIfChanged(dpkgList),
 		},
 		scrub: []string{
 			"/var/cache/debconf/*-old",
@@ -237,6 +321,13 @@ func Containerfile(m *manifest.Manifest, base, pmName, lock string) (string, err
 			pmName, strings.Join(SupportedPMs(), ", "))
 	}
 
+	if len(m.Remove) > 0 && p.remove == nil {
+		return "", fmt.Errorf("remove: is not supported on %s bases (only %s)", pmName, supporting(func(p pm) bool { return p.remove != nil }))
+	}
+	if m.LockBase && p.locked == nil {
+		return "", fmt.Errorf("lock_base: is not supported on %s bases (only %s)", pmName, supporting(func(p pm) bool { return p.locked != nil }))
+	}
+
 	var b strings.Builder
 	b.WriteString("# Generated by remora — DO NOT EDIT.\n")
 	b.WriteString("# Customize via remora.yaml, build_files/*.sh, and system_files/ instead.\n\n")
@@ -271,8 +362,10 @@ func Containerfile(m *manifest.Manifest, base, pmName, lock string) (string, err
 
 	// Layer 2: the package transaction, on its own so that editing a build
 	// script or the overlay does not invalidate it.
-	useLock := lock != "" && p.installLock != nil
-	if len(m.Packages) > 0 {
+	// A lockfile is resolved against the untouched base, so it does not apply
+	// once the base's packages are locked or removed.
+	useLock := lock != "" && p.installLock != nil && !m.LockBase && len(m.Remove) == 0 && len(m.Packages) > 0
+	if len(m.Packages) > 0 || len(m.Remove) > 0 {
 		const lockDst = "/run/remora"
 		if useLock {
 			b.WriteString("# Lockfile: the resolved package set. Its checksum is this layer's\n")
@@ -285,10 +378,20 @@ func Containerfile(m *manifest.Manifest, base, pmName, lock string) (string, err
 				s.WriteString(p.preInstall)
 				s.WriteString("\n")
 			}
-			if useLock {
+			switch {
+			case useLock:
 				s.WriteString(p.installLock(lockDst+"/"+lock) + "\n")
-			} else {
-				s.WriteString(p.install(m.Packages) + "\n")
+			case m.LockBase:
+				s.WriteString(p.locked.before)
+				s.WriteString(p.locked.install(m.Packages) + "\n")
+				s.WriteString(p.locked.after)
+			default:
+				if len(m.Remove) > 0 {
+					s.WriteString(p.remove(m.Remove) + "\n")
+				}
+				if len(m.Packages) > 0 {
+					s.WriteString(p.install(m.Packages) + "\n")
+				}
 			}
 			scrub := append(append([]string{}, p.scrub...), commonScrub...)
 			if useLock {
@@ -316,8 +419,33 @@ func Containerfile(m *manifest.Manifest, base, pmName, lock string) (string, err
 		s.WriteString("done\n")
 	})
 
+	// Labels bootc could read to show what a local image is built on, as
+	// proposed in https://forge.fedoraproject.org/atomic/tracker/issues/4.
+	fmt.Fprintf(&b, "LABEL io.github.bootc-dev.local.remote-base-ref=%q \\\n    io.github.bootc-dev.local.builder=\"remora\"\n\n", TrackedRef(base))
+
 	b.WriteString("RUN bootc container lint\n")
 	return b.String(), nil
+}
+
+// TrackedRef is the image name a pinned base follows: base without its
+// digest, when a tag is left to follow.
+func TrackedRef(base string) string {
+	name, _, pinned := strings.Cut(base, "@")
+	if pinned && strings.Contains(name[strings.LastIndex(name, "/")+1:], ":") {
+		return name
+	}
+	return base
+}
+
+// supporting lists the package managers for which has is true.
+func supporting(has func(pm) bool) string {
+	var names []string
+	for _, name := range SupportedPMs() {
+		if has(pms[name]) {
+			names = append(names, name)
+		}
+	}
+	return strings.Join(names, ", ")
 }
 
 // writeRun emits one heredoc RUN layer with the given mounts and body.

@@ -531,7 +531,7 @@ func ResolveLock(dir string, m *manifest.Manifest, base, pm string) string {
 		return ""
 	}
 
-	if len(m.Packages) == 0 || (m.Lockfile != nil && !*m.Lockfile) {
+	if len(m.Packages) == 0 || (m.Lockfile != nil && !*m.Lockfile) || m.LockBase || len(m.Remove) > 0 {
 		return fallback("disabled", "", nil, "")
 	}
 	r, ok := resolve.For(pm)
