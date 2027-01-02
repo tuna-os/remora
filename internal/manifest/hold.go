@@ -271,6 +271,8 @@ func InputsDigest(dir string, m *Manifest) (string, error) {
 		Base           string   `json:"base,omitempty"`
 		PackageManager string   `json:"package_manager,omitempty"`
 		Packages       []string `json:"packages,omitempty"`
+		Remove         []string `json:"remove,omitempty"`
+		LockBase       bool     `json:"lock_base,omitempty"`
 		ExtraRun       []string `json:"extra_run,omitempty"`
 		Image          string   `json:"image,omitempty"`
 		Lockfile       *bool    `json:"lockfile,omitempty"`
@@ -279,6 +281,8 @@ func InputsDigest(dir string, m *Manifest) (string, error) {
 		Base:           m.Base,
 		PackageManager: m.PackageManager,
 		Packages:       m.Packages,
+		Remove:         m.Remove,
+		LockBase:       m.LockBase,
 		ExtraRun:       m.ExtraRun,
 		Image:          m.Image,
 		Lockfile:       m.Lockfile,
