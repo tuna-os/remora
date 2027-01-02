@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("base: \"quay.io/x/y:1\\nRUN touch /pwned\"\n")

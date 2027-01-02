@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("extra_run: [\"echo hi\\nREMORA_EOF\\nRUN id\"]\n")

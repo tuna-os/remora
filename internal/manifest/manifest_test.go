@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 func TestRoundTrip(t *testing.T) {
@@ -311,6 +312,24 @@ func FuzzManifestLoad(f *testing.F) {
 		}
 		if err := m.Validate(); err != nil {
 			t.Fatalf("loaded manifest fails Validate: %v", err)
+		}
+		hasControl := func(v string) bool { return strings.ContainsFunc(v, unicode.IsControl) }
+		for name, v := range map[string]string{"base": m.Base, "schedule": m.Schedule, "image": m.Image} {
+			if hasControl(v) {
+				t.Fatalf("accepted %s with control characters: %q", name, v)
+			}
+		}
+		for _, pkg := range m.Packages {
+			if hasControl(pkg) {
+				t.Fatalf("accepted package with control characters: %q", pkg)
+			}
+		}
+		for _, run := range m.ExtraRun {
+			for _, line := range strings.Split(run, "\n") {
+				if strings.TrimSpace(line) == "REMORA_EOF" {
+					t.Fatalf("accepted extra_run with heredoc terminator: %q", run)
+				}
+			}
 		}
 		if m.ImageTag() == "" || m.OnCalendar() == "" {
 			t.Fatal("empty defaults")
