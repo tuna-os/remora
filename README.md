@@ -443,6 +443,15 @@ there, `sudo bootc customize` reaches the real `bootc`, so use it from a root
 shell or call `sudo remora` directly. `bootc status` still shows the local
 image. `sudo remora shims --remove` takes the wrapper out.
 
+## Arch (pacman) bases
+
+Arch does not support installing a package without upgrading the system, so on
+pacman bases each package build runs `pacman -Syu`: the local image gets
+current versions of the base's packages along with yours. The kernel, and any
+package with files under `/usr/lib/modules`, stays at the base image's
+version, because remora does not rebuild the initramfs. A build that would
+change the kernel fails. Kernel updates arrive with the base image.
+
 ## uupd integration (zero dependencies)
 
 If [uupd](https://github.com/ublue-os/uupd) is present, `remora init` drops

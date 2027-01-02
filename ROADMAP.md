@@ -51,7 +51,7 @@ the manifest accepts all six. The guarantees behind them are not equal (#56):
 |-----------------|----------------------|-------------------|----------------|
 | dnf | ✅ | ✅ `dnf5 manifest` (#34) | ✅ — CI `podman build` on `fedora-bootc` (#55) |
 | zypper | ✅ | ❌ | ❌ |
-| pacman | ✅ | ❌ | ❌ |
+| pacman | ✅ | ❌ | ✅ — CI `podman build` on `ghcr.io/tuna-os/marlin:base` |
 | apt | ✅ | ✅ `apt-get` (#158) | ✅ — CI `podman build` on `ghcr.io/tuna-os/flounder:base` (#158) |
 | portage | ✅ | ❌ | ❌ |
 | apk | ✅ | ❌ | ❌ |
