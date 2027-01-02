@@ -319,10 +319,11 @@ jobs:
           run() { sudo podman run --rm --entrypoint "" "$1" sh -c "$2"; }
           run localhost/remora-ci-pacman:latest 'pacman -Q htop'
 
-          # Nothing is left behind an upgrade except what remora holds back.
+          # Nothing is left to upgrade except the kernel, which remora holds
+          # back. (`--ignore` is per command, so -Qu does not mark it.)
           left=$(run localhost/remora-ci-pacman:latest 'pacman -Qu || true')
           echo "$left"
-          test -z "$(grep -v '\[ignored\]' <<<"$left" || true)"
+          test -z "$(grep -vE '^linux(-headers)? ' <<<"$left" || true)"
 
           # The kernel and its initramfs are the base image's.
           kernel='cd /usr/lib/modules && ls && sha256sum */vmlinuz */initramfs.img'
