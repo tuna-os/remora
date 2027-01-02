@@ -59,6 +59,64 @@ func TestContainerfilePacmanFullUpgradeHoldsKernel(t *testing.T) {
 	}
 }
 
+func TestContainerfileRemoveAndLockBase(t *testing.T) {
+	const base = "quay.io/fedora/fedora-bootc:latest@sha256:abc"
+	for name, tc := range map[string]struct {
+		pm   string
+		m    manifest.Manifest
+		want []string
+	}{
+		"dnf remove":    {"dnf", manifest.Manifest{Remove: []string{"toolbox"}}, []string{"dnf -y remove $unwanted", "for p in toolbox;"}},
+		"apt remove":    {"apt", manifest.Manifest{Remove: []string{"less"}}, []string{"apt-get remove -y $unwanted"}},
+		"pacman remove": {"pacman", manifest.Manifest{Remove: []string{"fastfetch"}}, []string{"pacman -R --noconfirm $unwanted"}},
+		"dnf locked": {"dnf", manifest.Manifest{LockBase: true, Packages: []string{"htop"}}, []string{
+			`--setopt="*.excludepkgs=$excludes"`, `! { [ ! -f "$p" ] && rpm -q`, "comm -23 /tmp/base-pkgs -", "rm -rf /var/lib/dnf/history*",
+		}},
+		"apt locked": {"apt", manifest.Manifest{LockBase: true, Packages: []string{"htop"}}, []string{
+			"apt-mark hold $locks", "--no-upgrade --no-remove", "apt-mark unhold $locks", "comm -23 /tmp/base-pkgs -",
+		}},
+	} {
+		cf, err := Containerfile(&tc.m, base, tc.pm, "remora.lock.yaml")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(cf, w) {
+				t.Errorf("%s: missing %q:\n%s", name, w, cf)
+			}
+		}
+		if strings.Contains(cf, "remora.lock.yaml") {
+			t.Errorf("%s: used a lockfile resolved against the untouched base", name)
+		}
+	}
+	for _, pmName := range []string{"zypper", "portage", "apk"} {
+		if _, err := Containerfile(&manifest.Manifest{Remove: []string{"x"}}, base, pmName, ""); err == nil {
+			t.Errorf("%s: remove: should be refused", pmName)
+		}
+	}
+	for _, pmName := range []string{"zypper", "pacman", "portage", "apk"} {
+		if _, err := Containerfile(&manifest.Manifest{LockBase: true}, base, pmName, ""); err == nil {
+			t.Errorf("%s: lock_base: should be refused", pmName)
+		}
+	}
+}
+
+func TestContainerfileBaseLabels(t *testing.T) {
+	for base, want := range map[string]string{
+		"quay.io/fedora/fedora-bootc:latest@sha256:abc": "quay.io/fedora/fedora-bootc:latest",
+		"localhost:5000/os@sha256:abc":                  "localhost:5000/os@sha256:abc",
+		"ghcr.io/tuna-os/yellowfin:gnome":               "ghcr.io/tuna-os/yellowfin:gnome",
+	} {
+		cf, err := Containerfile(&manifest.Manifest{}, base, "dnf", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w := `io.github.bootc-dev.local.remote-base-ref="` + want + `"`; !strings.Contains(cf, w) {
+			t.Errorf("%s: missing %s", base, w)
+		}
+	}
+}
+
 func TestContainerfileUnsupportedPM(t *testing.T) {
 	if _, err := Containerfile(&manifest.Manifest{}, "x", "nix", ""); err == nil {
 		t.Fatal("expected error for unsupported package manager")

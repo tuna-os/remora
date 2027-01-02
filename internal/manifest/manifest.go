@@ -33,6 +33,13 @@ type Manifest struct {
 	PackageManager string `yaml:"package_manager,omitempty"`
 	// Packages are installed with the base's package manager.
 	Packages []string `yaml:"packages"`
+	// Remove are packages that come with the base image and should not be in
+	// the local one. dnf, apt and pacman bases.
+	Remove []string `yaml:"remove,omitempty"`
+	// LockBase keeps every package in the base image at its version, so the
+	// layer can only add packages. A distribution can ship it set in its
+	// default manifest. dnf and apt bases.
+	LockBase bool `yaml:"lock_base,omitempty"`
 	// ExtraRun lines are executed verbatim (shell) before package
 	// installation — the escape hatch for extra repos, keys, or exotic
 	// builders like BuildStream. Each entry is one shell command.
@@ -291,6 +298,18 @@ func (m *Manifest) RemoveNixPackages(pkgs []string) []string {
 // generated Containerfile and systemd timer unit, where a control character
 // (a newline above all) would inject extra lines. An extra_run entry may not
 // contain a line that closes the layer's heredoc.
+// validPackageName rejects names that would not survive being written into the
+// generated build script.
+func validPackageName(p string) error {
+	if err := noControlChars("package name", p); err != nil {
+		return err
+	}
+	if strings.ContainsAny(p, " \t\n'\"`$&|;<>(){}\\") {
+		return fmt.Errorf("package name %q contains shell metacharacters", p)
+	}
+	return nil
+}
+
 func (m *Manifest) Validate() error {
 	return m.validate(false)
 }
@@ -320,15 +339,23 @@ func (m *Manifest) validate(allowOptionPackages bool) error {
 		}
 	}
 	for _, p := range m.Packages {
-		if err := noControlChars("package name", p); err != nil {
-			return err
-		}
 		if !allowOptionPackages && strings.HasPrefix(p, "-") {
 			return fmt.Errorf("package name %q looks like a package-manager option", p)
 		}
-		if strings.ContainsAny(p, " \t\n'\"`$&|;<>(){}\\") {
-			return fmt.Errorf("package name %q contains shell metacharacters", p)
+		if err := validPackageName(p); err != nil {
+			return err
 		}
+	}
+	for _, p := range m.Remove {
+		if strings.HasPrefix(p, "-") {
+			return fmt.Errorf("package name %q looks like a package-manager option", p)
+		}
+		if err := validPackageName(p); err != nil {
+			return err
+		}
+	}
+	if m.LockBase && len(m.Remove) > 0 {
+		return fmt.Errorf("lock_base only allows adding packages: drop lock_base or remove")
 	}
 	if m.Nix != nil {
 		if !nixpkgsPin.MatchString(m.Nix.Nixpkgs) {

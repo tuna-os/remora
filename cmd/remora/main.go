@@ -21,6 +21,7 @@ import (
 	"github.com/tuna-os/remora/internal/bootc"
 	"github.com/tuna-os/remora/internal/buildplan"
 	"github.com/tuna-os/remora/internal/factory"
+	"github.com/tuna-os/remora/internal/generate"
 	"github.com/tuna-os/remora/internal/host"
 	"github.com/tuna-os/remora/internal/manifest"
 	"github.com/tuna-os/remora/internal/registry"
@@ -52,6 +53,7 @@ Commands:
   shims                Install package-manager shims that redirect
                        'dnf install' etc. to remora (--remove to uninstall)
   layered              Succeed only if the next boot is remora's local image
+  reset                Switch back to the base image and disable rebuilds
 
 Flags:
   --dir DIR            State directory (default /etc/remora)
@@ -72,7 +74,7 @@ so rebuilds are reproducible; 'remora upgrade' is what moves the pin.
 Note: once remora has rebased the system to its local image, 'bootc upgrade'
 no longer knows how to update you — it does not recognize the base underneath
 the local layer. Use 'remora upgrade' instead. To go back to a system managed
-by bootc alone, run 'bootc rebase <base image>' and 'remora disable'.
+by bootc alone, run 'remora reset'.
 
 The manifest is /etc/remora/remora.yaml. Custom scripts go in
 /etc/remora/build_files/*.sh, file overlays in /etc/remora/system_files/.
@@ -107,7 +109,7 @@ func configureLogging(verbose bool) {
 var commands = []string{
 	"init", "install", "remove", "list", "build", "apply", "upgrade", "rebase",
 	"rollback", "generate", "enable", "disable", "status", "shims",
-	"layered",
+	"layered", "reset",
 }
 
 func run(args []string) error {
@@ -200,7 +202,7 @@ func run(args []string) error {
 	}
 
 	switch cmd {
-	case "init", "list", "build", "apply", "upgrade", "generate", "enable", "disable", "status", "shims", "layered":
+	case "init", "list", "build", "apply", "upgrade", "generate", "enable", "disable", "status", "shims", "layered", "reset":
 		if len(cmdArgs) > 0 {
 			return fmt.Errorf("%s takes no arguments", cmd)
 		}
@@ -242,6 +244,8 @@ func run(args []string) error {
 		return cmdShims(dir, removeFlag)
 	case "layered":
 		return cmdLayered(dir)
+	case "reset":
+		return cmdReset(dir)
 	default:
 		// Unreachable: commands lists every case above.
 		return fmt.Errorf("unknown command %q (see remora --help)", cmd)
@@ -491,6 +495,37 @@ func cmdShimBootc(dir, shimDir string) error {
 	}
 	fmt.Println("'bootc customize' runs remora, and a bare 'bootc upgrade' on a layered system runs 'remora upgrade'")
 	return nil
+}
+
+// cmdReset switches the system back to the base image, without remora's layer,
+// and turns remora's rebuild triggers off. The manifest is left alone.
+func cmdReset(dir string) error {
+	m, err := manifest.Load(dir)
+	if err != nil {
+		return err
+	}
+	ref := resetRef(dir, m)
+	if ref == "" {
+		return fmt.Errorf("no base image recorded in %s: run `bootc switch <image>` yourself, then `remora disable`", dir)
+	}
+	if err := bootc.BootcSwitch(ref, false, ""); err != nil {
+		return err
+	}
+	if err := factory.DisableTriggers("/", host.Systemctl); err != nil {
+		return fmt.Errorf("switched to %s, but rebuilds are still enabled and would switch back: %w", ref, err)
+	}
+	fmt.Printf("reboot to return to %s without the local layer\n", ref)
+	fmt.Println("your manifest is kept: 'remora enable' and 'remora build' bring the layer back")
+	return nil
+}
+
+// resetRef is the image to go back to: the manifest's base: when the user set
+// one, otherwise the name the pinned base follows.
+func resetRef(dir string, m *manifest.Manifest) string {
+	if m.Base != "" {
+		return m.Base
+	}
+	return generate.TrackedRef(manifest.LoadBase(dir))
 }
 
 // cmdLayered fails unless the next boot is remora's local image.

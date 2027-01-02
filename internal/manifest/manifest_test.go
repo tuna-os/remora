@@ -339,3 +339,19 @@ func FuzzManifestLoad(f *testing.F) {
 		}
 	})
 }
+
+func TestValidateRemoveAndLockBase(t *testing.T) {
+	ok := &Manifest{Remove: []string{"toolbox"}}
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, m := range map[string]*Manifest{
+		"option":        {Remove: []string{"--force"}},
+		"metacharacter": {Remove: []string{"a;b"}},
+		"locked remove": {LockBase: true, Remove: []string{"toolbox"}},
+	} {
+		if err := m.Validate(); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}

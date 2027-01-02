@@ -1058,3 +1058,19 @@ func TestShimsFallBackToOverlayOnReadOnlyDir(t *testing.T) {
 		t.Fatalf("wrapper still in the overlay: %v", err)
 	}
 }
+
+func TestResetRef(t *testing.T) {
+	dir := t.TempDir()
+	if got := resetRef(dir, &manifest.Manifest{}); got != "" {
+		t.Errorf("no pin: got %q", got)
+	}
+	if err := manifest.SaveBase(dir, "quay.io/fedora/fedora-bootc:latest@sha256:abc"); err != nil {
+		t.Fatal(err)
+	}
+	if got := resetRef(dir, &manifest.Manifest{}); got != "quay.io/fedora/fedora-bootc:latest" {
+		t.Errorf("followed base: got %q", got)
+	}
+	if got := resetRef(dir, &manifest.Manifest{Base: "ghcr.io/x/y:z"}); got != "ghcr.io/x/y:z" {
+		t.Errorf("explicit base: got %q", got)
+	}
+}

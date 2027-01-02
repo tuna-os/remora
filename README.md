@@ -155,6 +155,8 @@ package_manager: ""       # empty = auto-detect (dnf | zypper | pacman | apt | p
 packages:
   - htop
   - tailscale
+remove: []                # base packages to uninstall (dnf, apt, pacman)
+lock_base: false          # true = only add; base packages keep their version (dnf, apt)
 extra_run:                # verbatim shell, runs BEFORE package install —
   - dnf config-manager addrepo --from-repofile=https://pkgs.tailscale.com/stable/fedora/tailscale.repo
 image: localhost/remora:latest
@@ -173,6 +175,54 @@ nix:                      # optional: Nix packages baked into the image
   `system_files/etc/sysctl.d/99-tuning.conf`).
 - **`lockfile`** opts out of lockfile resolution (see below). Leave it unset;
   it exists for when resolution misbehaves against a particular base.
+
+### Keeping the base as shipped: `lock_base`
+
+A package you layer can pull in a newer version of a library the base image
+already has, and then the running system is no longer the one the image was
+tested as. With `lock_base: true` the package step may only add: every
+installed package keeps its version, and the build fails if a package would
+need a newer one. A distribution can ship it in its default manifest.
+
+The trade-off is that an install can fail until the base image catches up with
+the repository. Layered packages then move when the base does, and no lockfile
+is used. It works on dnf and apt bases. It is not offered on pacman bases,
+because Arch does not support installing without upgrading. It does not cover
+what `extra_run` or `build_files/` scripts do.
+
+### Removing base packages: `remove`
+
+```yaml
+remove:
+  - toolbox
+```
+
+Listed packages are uninstalled before `packages:` are installed, and names
+the base does not have are skipped. It works on dnf, apt and pacman bases.
+`remora remove PKG` only takes a package out of `packages:`; it does not edit
+this list. `remove` and `lock_base` cannot be used together.
+
+### Local package files
+
+A package file in `system_files/` can be named by its path in `packages:`:
+
+```yaml
+packages:
+  - /usr/share/remora-rpms/example-1.0-1.x86_64.rpm   # from system_files/usr/share/remora-rpms/
+```
+
+### Going back to the base image
+
+`sudo remora reset` switches bootc back to the base image, without the local
+layer, and turns off remora's rebuild triggers. Reboot to finish. The manifest
+is kept, so `remora enable` and `remora build` bring the layer back.
+
+### Labels
+
+The local image carries `io.github.bootc-dev.local.remote-base-ref` (the image
+it follows) and `io.github.bootc-dev.local.builder`, the names
+[proposed upstream](https://forge.fedoraproject.org/atomic/tracker/issues/4)
+for `bootc status` to read. bootc does not read them yet.
 
 ### Nix packages
 
@@ -481,6 +531,7 @@ needed on those systems, and no linkage in either direction: it's one
 | `remora shims [--remove]` | Install/remove package-manager interception |
 | `remora shims --bootc` | Install the optional `bootc` wrapper |
 | `remora layered` | Succeed only if the next boot is remora's local image |
+| `remora reset` | Switch back to the base image without the layer, and disable rebuilds |
 
 `--no-build` on install/remove/upgrade/rebase edits state without triggering a
 build; `--dir` overrides the state directory (useful for tests/CI); a relative

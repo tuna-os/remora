@@ -343,3 +343,20 @@ func writeRawHold(t *testing.T, dir, content string) {
 		t.Fatal(err)
 	}
 }
+
+// A change to what is removed or locked is a new build, so it has to lift a
+// rollback hold like any other manifest edit.
+func TestInputsDigestCoversRemoveAndLockBase(t *testing.T) {
+	dir := t.TempDir()
+	seen := map[string]bool{}
+	for _, m := range []*Manifest{{}, {Remove: []string{"toolbox"}}, {LockBase: true}} {
+		d, err := InputsDigest(dir, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[d] {
+			t.Errorf("%+v has the digest of another manifest", m)
+		}
+		seen[d] = true
+	}
+}
