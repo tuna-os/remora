@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("image: \"localhost/x:1\\nRUN true\"\n")
