@@ -67,10 +67,12 @@ go build ./...
 `test`, runs a real `podman build --timestamp 0` and no-op rebuild check against
 `quay.io/fedora/fedora-bootc:latest` in `build`, runs the same against
 `ghcr.io/tuna-os/flounder:base` in `build-apt` (which also exercises the `apt`
-lockfile resolver and asserts the lockfile and rebuilt image ID are stable), and
-gates on a `required-checks` job with `if: always()`
-(`needs: [test, build, build-apt]`), so a skipped or cancelled job reports
-failure rather than an absent check.
+lockfile resolver and asserts the lockfile and rebuilt image ID are stable),
+builds on `ghcr.io/tuna-os/marlin:base` in `build-pacman` (which asserts the full
+upgrade left the base's kernel and initramfs alone), and gates on a
+`required-checks` job with `if: always()`
+(`needs: [test, build, build-apt, build-pacman]`), so a skipped or cancelled job
+reports failure rather than an absent check.
 
 `golangci-lint` (configured by `.golangci.yml`, version pinned in `ci.yml`) is
 the one CI check `just check` does not cover — `just lint` is `go vet` alone.

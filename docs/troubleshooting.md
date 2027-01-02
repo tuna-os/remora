@@ -364,6 +364,14 @@ the package layer, fixing a build script reuses the cached package layer.
   one of `dnf`, `zypper`, `pacman`, `apt`, `portage`, or `apk`, then run
   `sudo remora generate`.
 
+### `these packages would change the kernel` (pacman bases)
+
+- **Cause:** A package in `packages:` brought in a kernel or a kernel module
+  built for a different kernel than the base image's. remora holds the base's
+  kernel because it does not rebuild the initramfs.
+- **Fix:** Remove that package from `/etc/remora/remora.yaml`, or use a base
+  image that ships the kernel or module you want.
+
 ### Manifest validation errors
 
 - `package name "..." contains shell metacharacters`: Remove spaces, quotes, or

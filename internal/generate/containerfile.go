@@ -89,11 +89,28 @@ var pms = map[string]pm{
 			return "zypper --non-interactive install --no-recommends \\\n    " + strings.Join(pkgs, " \\\n    ")
 		},
 	},
+	// Arch supports only full upgrades: `pacman -Sy pkg` can install a
+	// package built against newer libraries than the base has. So the base's
+	// packages are upgraded in the same transaction. The exception is the
+	// kernel and its modules: nothing here rebuilds the initramfs, so every
+	// package with files under /usr/lib/modules is held at the base's
+	// version, and the build fails if the kernel changes anyway.
 	"pacman": {
 		cacheMounts: []string{"--mount=type=cache,dst=/var/cache/pacman/pkg"},
+		preInstall: "kernels=\"$(ls /usr/lib/modules 2>/dev/null || true)\"\n" +
+			"held=\"$(pacman -Ql | awk '$2 ~ \"^/usr/lib/modules/.\" { print $1 }' | sort -u | paste -sd, -)\"\n",
 		install: func(pkgs []string) string {
-			return "pacman -Sy --noconfirm --needed \\\n    " + strings.Join(pkgs, " \\\n    ")
+			// --cachedir: bootc images move pacman's cache under /usr, where
+			// a full upgrade's downloads would stay in the image.
+			return "pacman -Syu --noconfirm --needed --cachedir=/var/cache/pacman/pkg ${held:+--ignore=\"$held\"} \\\n    " +
+				strings.Join(pkgs, " \\\n    ") + "\n" +
+				"if [ \"$(ls /usr/lib/modules 2>/dev/null || true)\" != \"$kernels\" ]; then\n" +
+				"    echo 'remora: these packages would change the kernel, which remora cannot do on pacman bases' >&2\n" +
+				"    exit 1\n" +
+				"fi"
 		},
+		// Where bootc images keep pacman's log; it has timestamps.
+		scrub: []string{"/usr/lib/sysimage/log/pacman.log"},
 	},
 	"apt": {
 		cacheMounts: []string{

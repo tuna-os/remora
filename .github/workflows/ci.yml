@@ -262,10 +262,84 @@ jobs:
           test "$id1" = "$id2"
           grep -qF -- "$digest1" <<<"$digests2"
 
+  build-pacman:
+    # No job-level `if:` on this job; see the comment on `test`.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Ensure podman and skopeo are installed
+        run: |
+          set -euo pipefail
+          # Free unused runner toolchains so container storage has headroom.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          # Do not apt-install podman when the runner already ships one,
+          # avoiding crun/podman version skew; clear any stale lock files.
+          pkgs=()
+          if ! command -v podman >/dev/null 2>&1; then
+            pkgs+=(podman)
+          fi
+          if ! command -v skopeo >/dev/null 2>&1; then
+            pkgs+=(skopeo)
+          fi
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+          sudo rm -f /dev/shm/libpod_lock /dev/shm/libpod_rootless_lock_* || true
+          podman --version
+          skopeo --version
+      - name: Build and verify pacman full upgrade + no-op rebuild
+        run: |
+          set -euo pipefail
+          go build -o remora ./cmd/remora
+          D=$(mktemp -d)
+          trap 'sudo rm -rf "$D"' EXIT
+          BASE=ghcr.io/tuna-os/marlin:base
+          printf 'base: %s\npackages: [htop]\n' "$BASE" > "$D/remora.yaml"
+
+          # Pre-pull with retries: registry CDNs occasionally drop blobs mid-transfer.
+          for i in 1 2 3; do
+            sudo podman pull "$BASE" && break
+            [ "$i" -lt 3 ] || exit 1
+            sleep $((i * 10))
+          done
+
+          sudo ./remora upgrade --no-build --dir "$D"
+          grep -q '^FROM ghcr\.io/tuna-os/marlin:base@sha256:' "$D/Containerfile"
+          grep -q 'pacman -Syu' "$D/Containerfile"
+
+          sudo podman build --timestamp 0 -t localhost/remora-ci-pacman:latest "$D"
+          id1=$(sudo podman image inspect --format '{{.Id}}' localhost/remora-ci-pacman:latest)
+          run() { sudo podman run --rm --entrypoint "" "$1" sh -c "$2"; }
+          run localhost/remora-ci-pacman:latest 'pacman -Q htop'
+
+          # Nothing is left to upgrade except the kernel, which remora holds
+          # back. (`--ignore` is per command, so -Qu does not mark it.)
+          left=$(run localhost/remora-ci-pacman:latest 'pacman -Qu || true')
+          echo "$left"
+          test -z "$(grep -vE '^linux(-headers)? ' <<<"$left" || true)"
+
+          # The kernel and its initramfs are the base image's.
+          kernel='cd /usr/lib/modules && ls && sha256sum */vmlinuz */initramfs.img'
+          before=$(run "$BASE" "$kernel")
+          after=$(run localhost/remora-ci-pacman:latest "$kernel")
+          echo "$after"
+          test "$before" = "$after"
+
+          sudo podman build --timestamp 0 -t localhost/remora-ci-pacman:latest "$D"
+          id2=$(sudo podman image inspect --format '{{.Id}}' localhost/remora-ci-pacman:latest)
+          test "$id1" = "$id2"
+
   required-checks:
     if: always()
-    needs: [test, build, build-apt]
+    needs: [test, build, build-apt, build-pacman]
     runs-on: ubuntu-26.04
     steps:
       - name: Verify required validation passed
-        run: test "${{ needs.test.result }}" = success && test "${{ needs.build.result }}" = success && test "${{ needs.build-apt.result }}" = success
+        run: test "${{ needs.test.result }}" = success && test "${{ needs.build.result }}" = success && test "${{ needs.build-apt.result }}" = success && test "${{ needs.build-pacman.result }}" = success

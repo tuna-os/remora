@@ -12,7 +12,7 @@ func TestContainerfilePerPM(t *testing.T) {
 	cases := map[string][]string{
 		"dnf":     {"dnf -y install", "/var/cache/libdnf5"},
 		"zypper":  {"zypper --non-interactive install", "/var/cache/zypp"},
-		"pacman":  {"pacman -Sy --noconfirm --needed", "/var/cache/pacman/pkg"},
+		"pacman":  {"pacman -Syu --noconfirm --needed", "--cachedir=/var/cache/pacman/pkg", "/var/cache/pacman/pkg"},
 		"apt":     {"apt-get install -y", "/var/cache/apt"},
 		"portage": {"emerge --verbose", "/var/cache/distfiles"},
 		"apk":     {"apk add --no-interactive"},
@@ -33,6 +33,28 @@ func TestContainerfilePerPM(t *testing.T) {
 			if !strings.Contains(out, w) {
 				t.Errorf("%s: generated Containerfile missing %q", pm, w)
 			}
+		}
+	}
+}
+
+// Arch does not support `pacman -Sy pkg`, and the kernel has to stay at the
+// base's version because nothing rebuilds the initramfs.
+func TestContainerfilePacmanFullUpgradeHoldsKernel(t *testing.T) {
+	cf, err := Containerfile(&manifest.Manifest{Packages: []string{"htop"}}, "base@sha256:abc", "pacman", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cf, "pacman -Sy ") {
+		t.Error("partial upgrade: pacman -Sy without -u")
+	}
+	for _, w := range []string{
+		`${held:+--ignore="$held"}`,
+		`^/usr/lib/modules/.`,
+		"these packages would change the kernel",
+		"/usr/lib/sysimage/log/pacman.log",
+	} {
+		if !strings.Contains(cf, w) {
+			t.Errorf("generated Containerfile missing %q:\n%s", w, cf)
 		}
 	}
 }
