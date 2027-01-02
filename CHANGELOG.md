@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.6.0](https://github.com/tuna-os/remora/compare/v0.5.0...v0.6.0) (2027-01-02)
+
+
+### Features
+
+* lock_base, remove, base labels and `remora reset` ([#341](https://github.com/tuna-os/remora/issues/341)) ([6744bc5](https://github.com/tuna-os/remora/commit/6744bc514263753bd8b7bccac7e4a9491db092ea))
+* **resolve:** lockfile by trial install where dnf has no manifest plugin ([#342](https://github.com/tuna-os/remora/issues/342)) ([a45aecc](https://github.com/tuna-os/remora/commit/a45aeccfacb6ba8f3e54ecf08a205ee828f4b92c))
+* **shim:** add an optional bootc wrapper for `bootc customize` ([#336](https://github.com/tuna-os/remora/issues/336)) ([e63594e](https://github.com/tuna-os/remora/commit/e63594e905bb16fdb80abe366b297f4e346d66cc))
+
+
+### Bug Fixes
+
+* **pacman:** upgrade the base when installing, and hold the kernel ([#338](https://github.com/tuna-os/remora/issues/338)) ([1260869](https://github.com/tuna-os/remora/commit/126086974a15fedb7fb6fa8ea090c3b2edc2c858))
+
 ## [0.5.0](https://github.com/tuna-os/remora/compare/v0.4.8...v0.5.0) (2027-01-01)
 
 
