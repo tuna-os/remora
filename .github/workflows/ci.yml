@@ -326,11 +326,11 @@ jobs:
           test "$(run localhost/remora-ci-apt-locked:latest 'apt-mark showhold')" = "$(run "$BASE" 'apt-mark showhold')"
 
           # remove: a base package goes, and a name the base lacks is skipped.
-          run "$BASE" 'dpkg -s less >/dev/null'
-          printf 'base: %s\nremove: [less, no-such-package]\n' "$BASE" | sudo tee "$D/remora.yaml"
+          run "$BASE" 'command -v unzip'
+          printf 'base: %s\nremove: [unzip, no-such-package]\n' "$BASE" | sudo tee "$D/remora.yaml"
           sudo ./remora generate --dir "$D"
           sudo podman build --timestamp 0 -t localhost/remora-ci-apt-removed:latest "$D"
-          run localhost/remora-ci-apt-removed:latest '! command -v less'
+          run localhost/remora-ci-apt-removed:latest '! command -v unzip'
 
   build-pacman:
     # No job-level `if:` on this job; see the comment on `test`.
