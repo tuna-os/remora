@@ -16,6 +16,7 @@
 package resolve
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -66,11 +67,13 @@ func Path(dir string) string { return filepath.Join(dir, LockFile) }
 // resolution does not produce a fresh one, so a lockfile left by an earlier
 // build is never silently reused after the resolver becomes unavailable.
 func Clear(dir string) error {
-	err := os.Remove(Path(dir))
-	if os.IsNotExist(err) {
-		return nil
+	var errs []error
+	for _, name := range []string{LockFile, TrialLockFile} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
 	}
-	return err
+	return errors.Join(errs...)
 }
 
 // dnfResolver drives dnf5's manifest plugin (dnf5-plugin-manifest, which

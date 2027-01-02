@@ -209,6 +209,23 @@ jobs:
           echo "$changed"
           test -z "$changed"
 
+          # lockfile: true resolves by a trial install, since this base has no
+          # manifest plugin. An unchanged repository gives the same lockfile
+          # and the same image.
+          printf 'base: %s\nlockfile: true\npackages: [htop]\n' "$BASE" | sudo tee "$D/remora.yaml"
+          sudo rm -rf "$D/system_files"
+          sudo ./remora upgrade --no-build --dir "$D"
+          grep -q '^htop-' "$D/remora.lock.txt"
+          grep -q '^COPY remora\.lock\.txt ' "$D/Containerfile"
+          lock1=$(sha256sum "$D/remora.lock.txt")
+          sudo podman build --timestamp 0 -t localhost/remora-ci-lockfile:latest "$D"
+          id1=$(sudo podman image inspect --format '{{.Id}}' localhost/remora-ci-lockfile:latest)
+          run localhost/remora-ci-lockfile:latest 'rpm -q htop'
+          sudo ./remora upgrade --no-build --dir "$D"
+          test "$lock1" = "$(sha256sum "$D/remora.lock.txt")"
+          sudo podman build --timestamp 0 -t localhost/remora-ci-lockfile:latest "$D"
+          test "$id1" = "$(sudo podman image inspect --format '{{.Id}}' localhost/remora-ci-lockfile:latest)"
+
           # remove: a base package goes, and a name the base lacks is skipped.
           run "$BASE" 'rpm -q toolbox'
           printf 'base: %s\nremove: [toolbox, no-such-package]\n' "$BASE" | sudo tee "$D/remora.yaml"

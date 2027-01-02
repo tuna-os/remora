@@ -107,25 +107,19 @@ var pms = map[string]pm{
 			"--mount=type=cache,dst=/var/cache/libdnf5",
 			"--mount=type=cache,dst=/var/cache/dnf",
 		},
-		// The base image's rpmdb lives in a lower overlayfs layer. rpm's
-		// sqlite backend needs an atomic rename to write, which fails there
-		// ("database disk image is malformed"). Copy the rpmdb up into the
-		// upper (writable) layer before dnf touches it. The location is
-		// resolved from rpm itself (/usr/share/rpm on rpm-ostree/bootc,
-		// /usr/lib/sysimage/rpm elsewhere) and symlinks are followed so the
-		// real database directory is copied, not a link to the lower layer.
-		// See https://github.com/tuna-os/remora/issues/44.
-		preInstall: "rpmdb_dir=\"$(readlink -f \"$(rpm --eval '%_dbpath')\")\"\n" +
-			"if [ -d \"$rpmdb_dir\" ]; then\n" +
-			"    cp -a \"$rpmdb_dir\" \"$rpmdb_dir.copyup\"\n" +
-			"    rm -rf \"$rpmdb_dir\"\n" +
-			"    mv \"$rpmdb_dir.copyup\" \"$rpmdb_dir\"\n" +
-			"    rpm --rebuilddb\n" +
-			"fi\n",
+		preInstall: pkgmgr.RPMDBCopyUp,
 		install: func(pkgs []string) string {
 			return "dnf -y install \\\n    " + strings.Join(pkgs, " \\\n    ")
 		},
 		installLock: func(path string) string {
+			// A trial install's lockfile is a list of exact NEVRAs. --refresh
+			// because they may be newer than the build's cached metadata.
+			if strings.HasSuffix(path, ".txt") {
+				return "lock_pkgs=\"$(cat " + path + ")\"\n" +
+					"if [ -n \"$lock_pkgs\" ]; then\n" +
+					"    dnf -y --refresh install $lock_pkgs\n" +
+					"fi"
+			}
 			return "dnf5 manifest install --assumeyes --manifest " + path
 		},
 		remove: removeInstalled(`rpm -q "$p" >/dev/null 2>&1`, "dnf -y remove"),

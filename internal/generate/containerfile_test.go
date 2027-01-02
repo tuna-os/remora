@@ -117,6 +117,25 @@ func TestContainerfileBaseLabels(t *testing.T) {
 	}
 }
 
+func TestContainerfileTrialLockfileInstall(t *testing.T) {
+	cf, err := Containerfile(&manifest.Manifest{Packages: []string{"htop"}}, "base@sha256:abc", "dnf", "remora.lock.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{
+		"COPY remora.lock.txt /run/remora/remora.lock.txt",
+		`lock_pkgs="$(cat /run/remora/remora.lock.txt)"`,
+		"dnf -y --refresh install $lock_pkgs",
+	} {
+		if !strings.Contains(cf, w) {
+			t.Errorf("missing %q:\n%s", w, cf)
+		}
+	}
+	if strings.Contains(cf, "dnf5 manifest") {
+		t.Error("a trial lockfile does not need the manifest plugin")
+	}
+}
+
 func TestContainerfileUnsupportedPM(t *testing.T) {
 	if _, err := Containerfile(&manifest.Manifest{}, "x", "nix", ""); err == nil {
 		t.Fatal("expected error for unsupported package manager")

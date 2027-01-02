@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -538,8 +539,23 @@ func ResolveLock(dir string, m *manifest.Manifest, base, pm string) string {
 	if !ok {
 		return fallback("unsupported", "", nil, "")
 	}
+	file := resolve.LockFile
 	if !r.Available(base) {
-		return fallback("unavailable", "", nil, "%s is unavailable in %s; installing from the package list instead", r.Name(), base)
+		// `lockfile: true` asks for one even where it costs a trial install.
+		if pm != "dnf" || m.Lockfile == nil {
+			return fallback("unavailable", "", nil, "%s is unavailable in %s; installing from the package list instead", r.Name(), base)
+		}
+		if why := hiddenRepos(dir, m); why != "" {
+			return fallback("unsupported", "", nil, "%s can add repositories that a trial install would not see; installing from the package list instead", why)
+		}
+		r, file = resolve.DNFTrial{}, resolve.TrialLockFile
+		if !r.Available(base) {
+			return fallback("unavailable", "", nil, "%s is unavailable in %s; installing from the package list instead", r.Name(), base)
+		}
+		// The other resolver's lockfile must not sit next to this one.
+		if err := resolve.Clear(dir); err != nil {
+			return fallback("error", "lock_resolve_error", err, "could not remove a stale lockfile: %v", err)
+		}
 	}
 	if err := r.Resolve(base, dir, m.Packages); err != nil {
 		return fallback("error", "lock_resolve_error", err, "%s failed (%v); installing from the package list instead", r.Name(), err)
@@ -550,7 +566,21 @@ func ResolveLock(dir string, m *manifest.Manifest, base, pm string) string {
 		"status", "ok",
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
-	return resolve.LockFile
+	return file
+}
+
+// hiddenRepos names the part of the build that may configure repositories
+// which a container started from the bare base image does not have, or "".
+func hiddenRepos(dir string, m *manifest.Manifest) string {
+	if len(m.ExtraRun) > 0 {
+		return "extra_run"
+	}
+	for _, sub := range []string{"etc/yum.repos.d", "etc/dnf"} {
+		if _, err := os.Stat(filepath.Join(dir, "system_files", sub)); err == nil {
+			return "system_files/" + sub
+		}
+	}
+	return ""
 }
 
 // ResolveNixpkgs returns the current nixpkgs rev and the head of nix.branch.
