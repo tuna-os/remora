@@ -173,8 +173,9 @@ nix:                      # optional: Nix packages baked into the image
   would go; remora doesn't wrap bst, it just gives it a home).
 - **`system_files/`** is copied onto `/` verbatim (e.g.
   `system_files/etc/sysctl.d/99-tuning.conf`).
-- **`lockfile`** opts out of lockfile resolution (see below). Leave it unset;
-  it exists for when resolution misbehaves against a particular base.
+- **`lockfile`** (see [Lockfiles](#lockfiles)): leave it unset for auto,
+  `false` opts out, and `true` also resolves on dnf bases without the manifest
+  plugin, by a trial install.
 
 ### Keeping the base as shipped: `lock_base`
 
@@ -399,6 +400,17 @@ Each entry pins a package to an exact NEVRA, with the repository it came from
 and a checksum, so `dnf5 manifest install` fetches precisely those RPMs. Because
 the file lists only that resolved set, an unchanged set produces a
 byte-identical lockfile — which is what gives the no-op rebuild guarantee.
+
+#### dnf bases without the manifest plugin
+
+Stock `fedora-bootc` does not ship `dnf5-plugin-manifest`. Set
+`lockfile: true` there and remora resolves by a trial install instead: it
+installs `packages:` in a throwaway container from the base image, writes the
+exact versions that added or upgraded to `/etc/remora/remora.lock.txt`, and
+the build installs those. Layered packages then update when the repositories
+do, not only when the base does. It downloads the packages on every
+resolution, so it is not the default. It is skipped when `extra_run` or
+`system_files/` can add repositories, which the trial container would not have.
 
 #### When it is written and refreshed
 

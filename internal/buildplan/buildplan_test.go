@@ -1586,3 +1586,19 @@ func TestRollbackRecognisesEveryDigestOfTheLocalImage(t *testing.T) {
 		})
 	}
 }
+
+func TestHiddenRepos(t *testing.T) {
+	dir := t.TempDir()
+	if got := hiddenRepos(dir, &manifest.Manifest{}); got != "" {
+		t.Errorf("plain manifest: %q", got)
+	}
+	if got := hiddenRepos(dir, &manifest.Manifest{ExtraRun: []string{"true"}}); got != "extra_run" {
+		t.Errorf("extra_run: %q", got)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "system_files/etc/yum.repos.d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := hiddenRepos(dir, &manifest.Manifest{}); got != "system_files/etc/yum.repos.d" {
+		t.Errorf("repo file: %q", got)
+	}
+}

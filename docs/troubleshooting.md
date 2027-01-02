@@ -214,6 +214,8 @@ simulation instead, with the same automatic fallback; the specifics below are
 for `dnf`.
 
 **Key behaviors to know:**
+- **No manifest plugin:** set `lockfile: true` to resolve by a trial install
+  instead; that lockfile is `/etc/remora/remora.lock.txt`.
 - **Fallback is automatic:** If `dnf5-plugin-manifest` is absent or
   `dnf5 manifest new` fails, `remora` prints
   `remora: dnf5 manifest failed (...); installing from the package list instead`,
